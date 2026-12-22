@@ -63,6 +63,12 @@ fn date_boundary_ms(date: &str, end_of_day: bool) -> Option<i64> {
         .map(|dt| dt.timestamp_millis() + if end_of_day { 999 } else { 0 })
 }
 
+/// 前端首屏就绪后调用一次
+#[tauri::command]
+pub fn show_main_when_ready(app: AppHandle) {
+    crate::show_main_once(&app);
+}
+
 #[tauri::command]
 pub async fn list_agents(app: AppHandle) -> std::result::Result<Vec<AgentStatus>, String> {
     blocking(app, move |state| {
@@ -554,6 +560,7 @@ pub fn save_settings(app: AppHandle, mut settings: Settings) -> std::result::Res
         *guard = settings;
         changed
     };
+    crate::match_window_background(&app);
     // 单价、币种、主题不影响用量数据,前端保存后会自己重新查询,不用陪跑一轮扫描
     if !agents_changed {
         return Ok(());

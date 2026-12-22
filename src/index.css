@@ -136,6 +136,11 @@ body {
   height: 100%;
 }
 
+html,
+body {
+  background-color: hsl(var(--background));
+}
+
 body {
   font-family: var(--font-sans);
 }
@@ -150,6 +155,11 @@ body {
 .pie-card svg path:focus,
 .pie-card .recharts-surface:focus {
   outline: none;
+}
+
+/* 窗口还没显示(src/lib/firstShow.ts):过渡会拖到显示之后才播,先关掉 */
+[data-booting] * {
+  transition: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

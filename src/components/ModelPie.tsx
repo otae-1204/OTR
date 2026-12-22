@@ -1,6 +1,7 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from "recharts";
 import type { ModelSlice, RangeSummary, Totals } from "../api/bindings";
+import { chartMotion, hasShown } from "../lib/firstShow";
 import { fmtCost, fmtTokens, fmtTps, fmtTtft, tpsTitle } from "../lib/format";
 import { cacheHitRate } from "./StatCard";
 import { EmptyState } from "./Skeleton";
@@ -79,6 +80,8 @@ export function ModelPie({
   selected,
   onSelect,
 }: ModelPieProps) {
+  // 首屏随窗口一起出现,不单独淡入
+  const [firstPaint] = useState(() => !hasShown());
   // 扇区按序取色,调色板来自当前主题
   const { chartPalette: PALETTE } = useTheme();
 
@@ -219,7 +222,7 @@ export function ModelPie({
                   paddingAngle={slices.length > 1 ? 2 : 0}
                   strokeWidth={2}
                   stroke="hsl(var(--card))"
-                  animationDuration={400}
+                  animationDuration={chartMotion(400)}
                   onClick={(entry: any) => {
                     const name = entry?.name ?? entry?.payload?.name;
                     if (typeof name === "string") {
@@ -376,7 +379,7 @@ export function ModelPie({
                 </div>
               </div>
             ) : (
-              <ul data-theme-part="legend" className="space-y-1.5 animate-fade-soft">
+              <ul data-theme-part="legend" className={`space-y-1.5 ${firstPaint ? "" : "animate-fade-soft"}`}>
                 {slices.map((s, i) => (
                   <li
                     key={s.name}

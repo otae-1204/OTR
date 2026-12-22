@@ -91,6 +91,8 @@ pub struct AppState {
     /// 同一时刻只允许一轮额度查询:后台轮询与手动刷新若并行,
     /// 会拿同一个刷新令牌各续期一次,后到的那次会因令牌已轮换而失败
     pub limits_round: Mutex<()>,
+    /// 主窗口还没显示过,等首屏就绪(见 `show_main_once`)。启动最小化时一开始就是 false
+    pub first_show: AtomicBool,
 }
 
 #[derive(Default)]
@@ -190,16 +192,15 @@ pub fn run() {
                 rescan: RescanGate::default(),
                 limits: limits::LimitsCache::default(),
                 limits_round: Mutex::new(()),
+                first_show: AtomicBool::new(!start_minimized),
             });
+            match_window_background(app.handle());
             tray::setup(app.handle())?;
-            if start_minimized {
-                // 托盘常驻应用:启动不弹主窗口,点托盘图标再打开
-                if let Some(window) = app.get_webview_window("main") {
-                    if let Err(e) = window.hide() {
-                        eprintln!("[otr] 启动最小化失败: {e}");
-                    }
-                }
-            }
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(FIRST_SHOW_DEADLINE);
+                show_main_once(&handle);
+            });
             let handle = watcher::start(app.handle().clone())?;
             {
                 let state = app.state::<AppState>();
@@ -219,6 +220,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::show_main_when_ready,
             commands::list_agents,
             commands::get_summary,
             commands::get_range_summary,
@@ -248,6 +250,29 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running OTR");
+}
+
+/// 前端自己最多等 1 秒就会要求显示,这里只防它根本没跑起来:窗口再空也得让用户看见
+const FIRST_SHOW_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// 主窗口创建时是隐藏的,首屏画好才显示,避免先闪一下白屏。
+/// 只在第一次生效:之后窗口显不显示由用户决定,不能把刚收起来的窗口又弹出来。
+fn show_main_once(app: &AppHandle) {
+    if app.state::<AppState>().first_show.load(Ordering::SeqCst) {
+        tray::show_main(app);
+    }
+}
+
+/// 窗口的原生底色跟随深浅模式:页面画出第一帧之前,以及拉大窗口的瞬间,露出来的是它
+fn match_window_background(app: &AppHandle) {
+    let dark = lock(&app.state::<AppState>().settings).theme != "light";
+    // 与 src/index.css 里两种模式的 --background 一致
+    let color = if dark { (29, 29, 32) } else { (255, 255, 255) };
+    if let Some(window) = app.get_webview_window("main") {
+        if let Err(e) = window.set_background_color(Some(color.into())) {
+            eprintln!("[otr] 设置窗口底色失败: {e}");
+        }
+    }
 }
 
 /// 额度刷新循环:每 `refresh_secs` 秒拉一轮。

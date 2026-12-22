@@ -9,6 +9,7 @@ import {
 import { useToday } from "./hooks/useToday";
 import { useUsageData } from "./hooks/useUsageData";
 import { useTheme } from "./theme/ThemeProvider";
+import { awaitFirstShow, settle, showNow } from "./lib/firstShow";
 import { compareVersions, fetchLatestVersion } from "./lib/remote";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -87,6 +88,16 @@ export default function App() {
   const rangeReqRef = useRef("");
   const prevReqRef = useRef("");
 
+  useEffect(awaitFirstShow, []);
+  useEffect(() => {
+    if (!loading && !summary) showNow();
+  }, [loading, summary]);
+  // 首屏直接画好,从别的页面切回来才淡入
+  const [firstView, setFirstView] = useState(true);
+  useEffect(() => {
+    if (view !== "dashboard") setFirstView(false);
+  }, [view]);
+
   useEffect(() => {
     let active = true;
     api
@@ -96,7 +107,8 @@ export default function App() {
       })
       .catch(() => {
         if (active) setAgentIconUrls({});
-      });
+      })
+      .finally(() => settle("icons"));
     return () => {
       active = false;
     };
@@ -147,9 +159,11 @@ export default function App() {
    */
   const enabledKey = (settings?.enabledAgents ?? []).slice().sort().join(",");
   const refreshKey = `${summary?.dataVersion ?? 0}:${enabledKey}`;
+  /** 刷新键要等首次数据到了才准。提前查,键一变又得整轮重来 */
+  const ready = summary !== null;
 
   useEffect(() => {
-    if (view !== "dashboard") return;
+    if (view !== "dashboard" || !ready) return;
     const reqKey = `${agentId ?? ""}|${range.from}|${range.to}|${enabledKey}`;
     rangeReqRef.current = reqKey;
     setRangeLoading(true);
@@ -168,14 +182,15 @@ export default function App() {
         if (active && rangeReqRef.current === reqKey) {
           setRangeLoading(false);
         }
-      });
+      })
+      .finally(() => settle("range"));
     return () => {
       active = false;
     };
-  }, [view, agentId, range.from, range.to, refreshKey]);
+  }, [view, ready, agentId, range.from, range.to, refreshKey]);
 
   useEffect(() => {
-    if (view !== "dashboard") return;
+    if (view !== "dashboard" || !ready) return;
     if (!prevWindow) {
       prevReqRef.current = "";
       setPrevSummary(null);
@@ -192,11 +207,12 @@ export default function App() {
       .catch((err) => {
         console.error("[App] 上一周期 getRangeSummary 失败", err);
         if (active && prevReqRef.current === reqKey) setPrevSummary(null);
-      });
+      })
+      .finally(() => settle("previous"));
     return () => {
       active = false;
     };
-  }, [view, agentId, prevWindow, enabledKey, refreshKey]);
+  }, [view, ready, agentId, prevWindow, enabledKey, refreshKey]);
 
   /** Agent id → 显示名。自定义 Agent 的名字只有后端知道 */
   const agentNames = useMemo(
@@ -456,7 +472,7 @@ export default function App() {
         {view === "dashboard" ? (
           <div
             key="dashboard"
-            className="mx-auto max-w-6xl animate-fade-in space-y-4 px-6 pb-10 pt-20"
+            className={`mx-auto max-w-6xl space-y-4 px-6 pb-10 pt-20 ${firstView ? "" : "animate-fade-in"}`}
           >
             {/* 筛选栏:Agent 下拉 + 日期范围单行小胶囊 */}
             <div className="sticky top-16 z-40">

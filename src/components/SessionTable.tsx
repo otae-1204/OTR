@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type SessionUsage } from "../api/bindings";
 import { useTheme } from "../theme/ThemeProvider";
+import { settle } from "../lib/firstShow";
 import { fmtCost, fmtDateTime, fmtTokens, fromNow } from "../lib/format";
 import { EmptyState, Skeleton } from "./Skeleton";
 import { ClockIcon } from "./icons";
@@ -82,7 +83,8 @@ export function SessionTable({
         if (active && requestId.current === current) {
           setSessions((prev) => prev ?? []);
         }
-      });
+      })
+      .finally(() => settle("sessions"));
     return () => {
       active = false;
     };

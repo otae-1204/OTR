@@ -55,6 +55,9 @@
 └─────────────────────────────────────────────────────────┘
 ```
 
+**启动显示**:主窗口创建时是隐藏的,首屏的主题、图标和各区块数据都到齐后,前端调 `show_main_when_ready` 显示。
+前端最多等 1 秒,Rust 另有 3 秒兜底,防止页面没跑起来时一直没有窗口;启动最小化时两者都不生效。
+
 **数据流**
 
 1. 启动:`paths` 探测各 Agent 数据目录 → Provider `detect()` 判断装没装
@@ -361,6 +364,7 @@ kv(k, v)                                               -- state:<agent> / data_v
 src/
 ├── main.tsx / App.tsx           # 主窗口:仪表盘 / 额度 / 设置;无 pages/ 目录
 ├── api/bindings.ts              # 手写的类型与命令封装
+├── lib/firstShow.ts             # 首屏齐了才显示主窗口,之前不播动画
 ├── hooks/useToday.ts            # 今天的本地日期,跨零点自动更新
 ├── hooks/useUsageData.ts        # summary + agents + settings;事件订阅 + 30s 轮询 + in-flight 去重
 ├── lib/

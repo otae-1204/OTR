@@ -1,6 +1,8 @@
+use std::sync::atomic::Ordering;
+
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{request_scan, themes, AppState};
 
@@ -52,6 +54,7 @@ fn reset_theme_to_default(app: &AppHandle) {
             eprintln!("[otr] 恢复默认主题:保存设置失败: {e}");
         }
     }
+    crate::match_window_background(app);
     for win in app.webview_windows().values() {
         if let Err(e) = win.eval(themes::RESET_SCRIPT) {
             eprintln!("[otr] 恢复默认主题:窗口 {} 执行复位脚本失败: {e}", win.label());
@@ -61,7 +64,12 @@ fn reset_theme_to_default(app: &AppHandle) {
     show_main(app);
 }
 
-pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
+pub fn show_main(app: &AppHandle) {
+    // 用户可能抢在首屏就绪之前就点了托盘,之后不必再自动显示。
+    // 启动中途再点一次图标也会走到这里,那时 AppState 可能还没注册,直接取会 panic
+    if let Some(state) = app.try_state::<AppState>() {
+        state.first_show.store(false, Ordering::SeqCst);
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.unminimize();

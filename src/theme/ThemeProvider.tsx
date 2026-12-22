@@ -10,6 +10,7 @@ import {
 } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api/bindings";
+import { settle } from "../lib/firstShow";
 import {
   applyResolvedTheme,
   normalizeMode,
@@ -182,6 +183,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         readPreferredMode();
       if (pick === pickSeq.current) applyWith(listing.entries, id, preferred);
       setLoading(false);
+      settle("theme");
     },
     [applyWith],
   );

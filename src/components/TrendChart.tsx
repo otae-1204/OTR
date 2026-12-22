@@ -13,6 +13,7 @@ import {
 } from "recharts";
 import { api, type DailyUsage } from "../api/bindings";
 import { useTheme } from "../theme/ThemeProvider";
+import { chartMotion, settle } from "../lib/firstShow";
 import { fmtTokens } from "../lib/format";
 import { alignPreviousBucket, type PreviousRange } from "../lib/range";
 import { EmptyState, Skeleton } from "./Skeleton";
@@ -295,7 +296,7 @@ export function TrendChart({
       }
     };
 
-    void load();
+    void load().finally(() => settle("trend"));
     return () => {
       active = false;
     };
@@ -626,7 +627,7 @@ export function TrendChart({
                       fill={seriesColor(id)}
                       stackId={stackBars ? "agents" : undefined}
                       maxBarSize={stackBars ? 36 : 28}
-                      animationDuration={400}
+                      animationDuration={chartMotion(400)}
                       radius={
                         !stackBars || index === agentIds.length - 1
                           ? [3, 3, 0, 0]
@@ -642,7 +643,7 @@ export function TrendChart({
                       stroke={seriesColor(id)}
                       strokeWidth={1.5}
                       fill={`url(#trend-grad-${index})`}
-                      animationDuration={400}
+                      animationDuration={chartMotion(400)}
                     />
                   ),
                 )}
@@ -658,7 +659,7 @@ export function TrendChart({
                     activeDot={false}
                     connectNulls={false}
                     legendType="none"
-                    animationDuration={400}
+                    animationDuration={chartMotion(400)}
                   />
                 ) : null}
               </ComposedChart>

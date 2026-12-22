@@ -286,6 +286,8 @@ export const AGENT_LABELS: Record<string, string> = {
  */
 
 export const api = {
+  /** 首屏就绪,显示主窗口。只有启动后第一次有效;设了启动最小化则什么都不做 */
+  showMainWhenReady: () => invoke<void>("show_main_when_ready"),
   listAgents: () => invoke<AgentStatus[]>("list_agents"),
   getSummary: () => invoke<UsageSummary>("get_summary"),
   getRangeSummary: (agent: string | null, from: string, to: string) =>

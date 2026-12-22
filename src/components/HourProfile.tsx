@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../api/bindings";
+import { chartMotion, settle } from "../lib/firstShow";
 import { fmtTokens } from "../lib/format";
 import { EmptyState, Skeleton } from "./Skeleton";
 import { ClockIcon } from "./icons";
@@ -65,7 +66,8 @@ export function HourProfile({
       .catch((err) => {
         console.error("[HourProfile] getHourProfile 失败", err);
         if (active && requestId.current === current) setRows([]);
-      });
+      })
+      .finally(() => settle("hours"));
     return () => {
       active = false;
     };
@@ -135,7 +137,13 @@ export function HourProfile({
                 cursor={{ fill: "hsl(var(--muted))", opacity: 0.35 }}
                 wrapperStyle={{ zIndex: 50, pointerEvents: "none" }}
               />
-              <Bar dataKey="totalTokens" fill={color} maxBarSize={22} radius={[3, 3, 0, 0]} />
+              <Bar
+                dataKey="totalTokens"
+                fill={color}
+                maxBarSize={22}
+                radius={[3, 3, 0, 0]}
+                animationDuration={chartMotion(400)}
+              />
             </BarChart>
           </ResponsiveContainer>
         </div>
