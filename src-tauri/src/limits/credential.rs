@@ -132,12 +132,84 @@ fn part_name(name: &str, index: usize) -> String {
     }
 }
 
+/// 把一条凭据写成若干分片,失败时把旧值写回去。
+///
+/// 以前写到一半失败会把已写的分片连同原名那条一起删掉:用户只是更新 Cookie 没成功,
+/// 原本能用的旧 Cookie 也没了。凭据库没有事务,这里只做到"尽量还原":
+/// 先读出旧分片,失败时旧的写回、多写出来的删掉。
+/// 读旧值只为了能回滚,读不出来也照样写新的 —— 否则一条坏掉的旧凭据会让用户再也存不进去。
+///
+/// 存取方式由调用方传入,这样不碰真实凭据库也能测失败路径。
+#[cfg(any(windows, target_os = "macos", test))]
+fn replace_parts(
+    name: &str,
+    secret: &str,
+    read: impl Fn(&str) -> std::result::Result<Option<String>, String>,
+    write: impl Fn(&str, &str) -> std::result::Result<(), String>,
+    remove: impl Fn(&str) -> std::result::Result<bool, String>,
+) -> std::result::Result<(), String> {
+    let chunks = split_secret(secret);
+    if chunks.len() > MAX_CHUNKS {
+        return Err("凭据太长,拆开之后仍然超过上限".into());
+    }
+    // None = 旧值读不出来,失败时无从恢复
+    let old: Option<Vec<String>> = (0..MAX_CHUNKS)
+        .map(|i| read(&part_name(name, i)))
+        .take_while(|part| !matches!(part, Ok(None)))
+        .map(|part| part.ok().flatten())
+        .collect();
+
+    let mut written = 0;
+    let mut put_new = || -> std::result::Result<(), String> {
+        for (i, chunk) in chunks.iter().enumerate() {
+            write(&part_name(name, i), chunk)?;
+            written = i + 1;
+        }
+        // 这次比上次短:把多出来的旧分片删掉,不然读的时候会拼上过期的尾巴
+        for i in chunks.len()..MAX_CHUNKS {
+            if !remove(&part_name(name, i))? {
+                break;
+            }
+        }
+        Ok(())
+    };
+    let Err(e) = put_new() else {
+        return Ok(());
+    };
+
+    if written == 0 {
+        return Err(e); // 第一片就没写进去,旧凭据没有被动过
+    }
+    let mut restored = old.is_some();
+    let old = old.unwrap_or_default();
+    for (i, part) in old.iter().enumerate() {
+        restored &= write(&part_name(name, i), part).is_ok();
+    }
+    // 新旧分片混在一起会拼出一条坏凭据,没有旧值可写回的位置就清空
+    for i in old.len()..written {
+        restored &= remove(&part_name(name, i)).is_ok();
+    }
+    if restored {
+        Err(e)
+    } else {
+        Err(format!("{e};旧凭据也没能完整恢复,请重新填写"))
+    }
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod store {
-    use super::{part_name, split_secret, MAX_CHUNKS, SERVICE};
+    use super::{part_name, replace_parts, MAX_CHUNKS, SERVICE};
 
     fn entry(name: &str) -> std::result::Result<keyring::Entry, String> {
         keyring::Entry::new(SERVICE, name).map_err(|e| format!("凭据库不可用: {e}"))
+    }
+
+    fn read_one(name: &str) -> std::result::Result<Option<String>, String> {
+        match entry(name)?.get_password() {
+            Ok(part) => Ok(Some(part)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(format!("读取旧凭据失败: {e}")),
+        }
     }
 
     fn write_one(name: &str, secret: &str) -> std::result::Result<(), String> {
@@ -155,28 +227,10 @@ mod store {
     }
 
     pub fn set(name: &str, secret: &str) -> std::result::Result<(), String> {
-        let chunks = split_secret(secret);
-        if chunks.is_empty() {
+        if secret.is_empty() {
             return delete(name);
         }
-        if chunks.len() > MAX_CHUNKS {
-            return Err("凭据太长,拆开之后仍然超过上限".into());
-        }
-        for (i, chunk) in chunks.iter().enumerate() {
-            if let Err(e) = write_one(&part_name(name, i), chunk) {
-                for j in 0..=i {
-                    let _ = remove_one(&part_name(name, j));
-                }
-                return Err(e);
-            }
-        }
-        // 这次比上次短:把多出来的旧分片删掉,不然读的时候会拼上过期的尾巴
-        for i in chunks.len()..MAX_CHUNKS {
-            if !remove_one(&part_name(name, i))? {
-                break;
-            }
-        }
-        Ok(())
+        replace_parts(name, secret, read_one, write_one, remove_one)
     }
 
     pub fn get(name: &str) -> Option<String> {
@@ -328,6 +382,71 @@ mod tests {
         for part in &parts {
             assert!(part.encode_utf16().count() * 2 <= 2560);
         }
+    }
+
+    /// 更新到一半失败:旧凭据原样还在,多写出来的分片被清掉;成功时旧尾巴不残留。
+    #[test]
+    fn failed_update_keeps_the_previous_secret() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::BTreeMap;
+
+        let vault: RefCell<BTreeMap<String, String>> = RefCell::default();
+        // 还允许成功写几次;用完那一次失败,之后恢复正常(对应偶发的写入失败)
+        let writes_left = Cell::new(usize::MAX);
+        let set = |secret: &str| {
+            replace_parts(
+                "k",
+                secret,
+                |n| Ok(vault.borrow().get(n).cloned()),
+                |n, v| {
+                    let left = writes_left.get();
+                    writes_left.set(left.wrapping_sub(1));
+                    if left == 0 {
+                        return Err("写入凭据失败".into());
+                    }
+                    vault.borrow_mut().insert(n.into(), v.into());
+                    Ok(())
+                },
+                |n| Ok(vault.borrow_mut().remove(n).is_some()),
+            )
+        };
+        let old = "a".repeat(CHUNK_UTF16_UNITS + 10);
+        set(&old).unwrap();
+        let before = vault.borrow().clone();
+        assert_eq!(before.len(), 2);
+
+        // 新凭据要写 4 片,第 4 片失败
+        writes_left.set(3);
+        let err = set(&"b".repeat(CHUNK_UTF16_UNITS * 3 + 10)).unwrap_err();
+        assert_eq!(err, "写入凭据失败");
+        assert_eq!(*vault.borrow(), before, "旧凭据必须原样保留");
+
+        writes_left.set(0);
+        set("x").unwrap_err();
+        assert_eq!(*vault.borrow(), before, "一片都没写进去时旧凭据不动");
+
+        writes_left.set(usize::MAX);
+        set("short").unwrap();
+        assert_eq!(vault.borrow().len(), 1, "变短之后不能留下旧尾巴");
+        assert_eq!(vault.borrow()["k"], "short");
+    }
+
+    /// 旧凭据读不出来(条目损坏)也要能存进新的
+    #[test]
+    fn unreadable_old_secret_does_not_block_saving() {
+        let saved = std::cell::RefCell::new(String::new());
+        replace_parts(
+            "k",
+            "new",
+            |_| Err("读取失败".into()),
+            |_, v| {
+                saved.replace(v.into());
+                Ok(())
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(*saved.borrow(), "new");
     }
 
     /// 空名、路径穿越、以及不在生成规则里的自拟条目名,都不能写。

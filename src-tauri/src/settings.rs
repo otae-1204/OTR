@@ -323,10 +323,30 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        let mut s: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|x| serde_json::from_str(&x).ok())
-            .unwrap_or_default();
+        // 下面的补录会立刻回写。读不出来的文件只有备份成功之后才允许覆盖,
+        // 否则一次解析失败就把用户的定价、自定义 Agent、额度账号永久换成默认值。
+        let (mut s, can_save) = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(s) => (s, true),
+                Err(e) => {
+                    let backup = path.with_extension(format!(
+                        "json.bad-{}",
+                        chrono::Local::now().format("%Y%m%d%H%M%S")
+                    ));
+                    let saved = std::fs::copy(path, &backup);
+                    eprintln!(
+                        "[otr] 设置文件无法解析({e}),改用默认值;原文件备份到 {}: {}",
+                        backup.display(),
+                        if saved.is_ok() { "成功" } else { "失败" }
+                    );
+                    (Settings::default(), saved.is_ok())
+                }
+            },
+            Err(e) => (
+                Settings::default(),
+                e.kind() == std::io::ErrorKind::NotFound,
+            ),
+        };
         // 只在内存里补齐;下次任何保存都会把它写进文件,不为此单独写盘
         s.normalize_preferred_mode();
         if !s.migrated_v2 {
@@ -337,7 +357,9 @@ impl Settings {
                 }
             }
             s.migrated_v2 = true;
-            let _ = s.save(path);
+            if can_save {
+                let _ = s.save(path);
+            }
         }
         // 新版本新增的内置 Agent:没见过的一次性自动启用(用户手动停用后不会复活)
         let mut changed = false;
@@ -378,16 +400,25 @@ impl Settings {
             }
             changed = true;
         }
-        if changed {
+        if changed && can_save {
             let _ = s.save(path);
         }
         s
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        // 先写同目录的临时文件再替换:直接覆盖写到一半断电或磁盘满,会留下半截 JSON。
+        // rename 在 Windows 上同样会替换已有文件(标准库用的是 MoveFileEx 的替换语义)。
+        let tmp = path.with_extension("json.tmp");
+        let written = std::fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|_| f.sync_all()))
+            .and_then(|_| std::fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(written?)
     }
 
     /// 偏好模式缺失或不合法时,用 `theme`(上次生效的模式)推导;两者都不合法时用暗色。
@@ -733,6 +764,49 @@ mod tests {
             !again.limit_providers.iter().any(|p| p == "grok"),
             "关掉之后不能在下次启动时复活"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 设置文件坏了:原文件先备份再用默认值;保存走临时文件替换,不留残余
+    #[test]
+    fn corrupt_settings_are_backed_up_before_defaults_are_written() {
+        let dir = std::env::temp_dir().join(format!("otr-bad-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let broken = r#"{"migratedV2":true,"pricing":{"mine":{"input":3"#;
+        std::fs::write(&path, broken).unwrap();
+
+        let s = Settings::load(&path);
+        assert!(s.pricing.get("mine").is_none());
+        let names = || -> Vec<String> {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let backup = names()
+            .into_iter()
+            .find(|n| n.starts_with("settings.json.bad-"))
+            .expect("必须留下备份");
+        assert_eq!(std::fs::read_to_string(dir.join(backup)).unwrap(), broken);
+
+        // 覆盖已有文件,之后正常读取不再产生新备份
+        s.save(&path).unwrap();
+        Settings::load(&path);
+        assert_eq!(names().len(), 2, "只该有设置文件和那一份备份: {:?}", names());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 写不进去要报错,而且旧文件原样保留
+    #[test]
+    fn failed_save_leaves_the_old_file_untouched() {
+        let dir = std::env::temp_dir().join(format!("otr-save-fail-{}", std::process::id()));
+        let path = dir.join("settings.json");
+        // 临时文件的位置被一个目录占住 → 创建失败
+        std::fs::create_dir_all(dir.join("settings.json.tmp")).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        assert!(Settings::default().save(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

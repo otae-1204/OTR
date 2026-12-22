@@ -135,6 +135,11 @@ pub struct ProviderLimits {
     pub balance: Option<Balance>,
     /// 本次数据抓取时刻(unix ms);0 = 从未成功
     pub fetched_at: i64,
+    /// 确认没有凭据(没填、已删除、已登出)。和"这次没读到"不是一回事:
+    /// 前者旧数字已经不属于任何登录态,要清掉;后者要保留。不能用 `configured` 代替 ——
+    /// 程序没在运行、登录文件一时读不出时它也是 false。
+    #[serde(skip)]
+    pub credential_missing: bool,
 }
 
 impl ProviderLimits {
@@ -151,6 +156,7 @@ impl ProviderLimits {
     pub fn unconfigured(account_id: &str, label: &str, provider: &str, hint: &str) -> Self {
         let mut s = Self::new(account_id, label, provider);
         s.error = Some(hint.into());
+        s.credential_missing = true;
         s
     }
 }
@@ -321,6 +327,26 @@ pub struct AccountPlan {
     pub builtin: bool,
 }
 
+/// 拉一轮额度并写进缓存;`only` 只刷新一个账号。后台轮询与手动刷新都走这里。
+pub fn refresh(state: &crate::AppState, only: Option<&str>) {
+    // 排队而不是并行:见 AppState::limits_round。账号清单要在轮到自己之后再取,
+    // 等待期间用户可能刚改过设置。
+    let _round = crate::lock(&state.limits_round);
+    let plans = resolve_accounts(&crate::lock(&state.settings));
+    let fresh = plans
+        .iter()
+        .filter(|p| only.is_none_or(|id| p.account.id == id))
+        .map(fetch_account)
+        .collect();
+    // 写缓存时一直握着设置锁:删除账号也是先拿设置锁再清缓存,这样两边不会交错
+    let settings = crate::lock(&state.settings);
+    let keep: Vec<String> = resolve_accounts(&settings)
+        .into_iter()
+        .map(|p| p.account.id)
+        .collect();
+    state.limits.merge_current(fresh, &keep);
+}
+
 /// 查一个账号。**单个账号失败绝不牵连其它账号**:每个都返回自己的结果。
 pub fn fetch_account(plan: &AccountPlan) -> ProviderLimits {
     let acc = &plan.account;
@@ -399,8 +425,11 @@ fn fetch_qwen(acc: &crate::settings::LimitAccount) -> ProviderLimits {
     }
 
     let mut notes = Vec::new();
+    // 两条凭据都确认不在,才算这个账号没有凭据
+    let mut credential_missing = true;
     if let Some(name) = cookie_name.as_deref() {
         let got = qwen::fetch_with_cookie(name);
+        credential_missing &= got.credential_missing;
         if !got.windows.is_empty() {
             return got;
         }
@@ -420,6 +449,7 @@ fn fetch_qwen(acc: &crate::settings::LimitAccount) -> ProviderLimits {
     if notes.is_empty() {
         if let Some(name) = key_name.as_deref() {
             let got = qwen::fetch_with_credential(name);
+            credential_missing &= got.credential_missing;
             if !got.windows.is_empty() {
                 return got;
             }
@@ -430,7 +460,8 @@ fn fetch_qwen(acc: &crate::settings::LimitAccount) -> ProviderLimits {
     }
 
     let mut out = ProviderLimits::new(&acc.id, &acc.label, "qwen");
-    out.configured = true;
+    out.configured = !credential_missing;
+    out.credential_missing = credential_missing;
     out.error = Some(if notes.is_empty() {
         "没有查到 Coding Plan 用量".into()
     } else {
@@ -570,6 +601,8 @@ fn combine_stepfun(mut balance: ProviderLimits, plan: ProviderLimits) -> Provide
     // "未配置 STEPFUN_API_KEY",会以为自己白配了(实测截图就是这样)。
     // 把两条来源各自的状态都说清楚。
     let mut out = balance;
+    // 只缺一条凭据时另一条可能只是网络失败,它的旧数字还要留着
+    out.credential_missing &= plan.credential_missing;
     out.error = Some(match (out.configured, plan.error) {
         // 余额没配 + 订阅有明确报错 → 报订阅那条,它更接近用户刚做的事
         (false, Some(plan_err)) => format!(
@@ -773,25 +806,32 @@ impl LimitsCache {
         crate::lock(&self.inner).clone()
     }
 
-    pub fn replace(&self, next: Vec<ProviderLimits>) {
-        *crate::lock(&self.inner) = next;
-    }
-
-    /// 合并一轮刷新结果:成功的替换,失败的保留旧数据并挂上错误。
+    /// 合并一轮刷新结果:成功的替换,失败的保留旧数据并挂上错误;
+    /// 凭据已经不在的不算失败,直接换成"未配置",否则登出后旧额度会一直挂着。
     pub fn merge(&self, fresh: Vec<ProviderLimits>) {
         let mut guard = crate::lock(&self.inner);
         for item in fresh {
             match guard.iter_mut().find(|p| p.account_id == item.account_id) {
-                Some(slot) if item.error.is_some() && slot.fetched_at > 0 => {
+                Some(slot)
+                    if item.error.is_some() && !item.credential_missing && slot.fetched_at > 0 =>
+                {
                     *slot = keep_last_success(slot, item.error.clone().unwrap_or_default());
                 }
                 Some(slot) => *slot = item,
                 None => guard.push(item),
             }
         }
-        // 已被删除的账号要从缓存里消失
-        let ids: Vec<String> = guard.iter().map(|p| p.account_id.clone()).collect();
-        let _ = ids;
+    }
+
+    /// 合并一轮结果,但只认 `keep` 里的账号,并按它的顺序排好。
+    ///
+    /// 查询要好几秒,期间账号可能已被删掉或停用;直接合并会把它的卡片又写回来。
+    pub fn merge_current(&self, fresh: Vec<ProviderLimits>, keep: &[String]) {
+        self.merge(fresh);
+        let place = |id: &str| keep.iter().position(|k| k == id);
+        let mut guard = crate::lock(&self.inner);
+        guard.retain(|p| place(&p.account_id).is_some());
+        guard.sort_by_key(|p| place(&p.account_id));
     }
 
     /// 只保留这些账号(删除账号后调用)
@@ -930,6 +970,73 @@ mod tests {
         let got = cache.snapshot();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].account_id, "cursor-work");
+    }
+
+    /// 登出或删掉密钥:旧数字清掉。只是没读到:旧数字保留。
+    #[test]
+    fn missing_credentials_clear_old_numbers_but_unreadable_ones_do_not() {
+        let cache = LimitsCache::default();
+        cache.merge(vec![sample(1000)]);
+        let mut unreadable = ProviderLimits::new("cursor-work", "工作", "cursor");
+        unreadable.error = Some("没有在运行".into());
+        cache.merge(vec![unreadable]);
+        assert_eq!(cache.snapshot()[0].windows.len(), 1);
+
+        cache.merge(vec![ProviderLimits::unconfigured("cursor-work", "工作", "cursor", "请登录")]);
+        let got = cache.snapshot();
+        assert!(got[0].windows.is_empty() && !got[0].configured);
+        assert_eq!(got[0].fetched_at, 0);
+    }
+
+    /// 千问的两条凭据都删掉后要认作没有凭据(不发网络)
+    #[test]
+    fn qwen_without_any_stored_credential_is_missing() {
+        let got = fetch_qwen(&crate::settings::LimitAccount {
+            id: "qwen-gone".into(),
+            provider: "qwen".into(),
+            secret_ref: Some("limit.qwen.qwen-gone.key".into()),
+            cookie_ref: Some("limit.qwen.qwen-gone.cookie".into()),
+            ..Default::default()
+        });
+        assert!(got.credential_missing);
+        assert!(!got.configured, "卡片要显示待配置");
+    }
+
+    /// StepFun 没填 Key、订阅又恰好断网:不能当成"没有凭据"把订阅的旧数字清掉
+    #[test]
+    fn stepfun_is_only_missing_when_both_credentials_are() {
+        let missing = || ProviderLimits::unconfigured("s", "S", "stepfun", "未配置");
+        let mut failed = ProviderLimits::new("s", "S", "stepfun");
+        failed.configured = true;
+        failed.error = Some("http 500".into());
+        assert!(!combine_stepfun(missing(), failed.clone()).credential_missing);
+        assert!(!combine_stepfun(failed, missing()).credential_missing);
+        assert!(combine_stepfun(missing(), missing()).credential_missing);
+    }
+
+    /// 查询途中账号被删:晚到的结果不能把卡片写回来;其余账号失败时仍保留旧数字
+    #[test]
+    fn late_results_do_not_resurrect_removed_accounts() {
+        let cache = LimitsCache::default();
+        let named = |id: &str, at: i64| {
+            let mut p = sample(at);
+            p.account_id = id.into();
+            p
+        };
+        cache.merge(vec![named("b", 1), named("gone", 1)]);
+        cache.retain_accounts(&["b".to_string()]);
+
+        let mut failed = ProviderLimits::new("b", "b", "cursor");
+        failed.error = Some("http 500".into());
+        cache.merge_current(
+            vec![failed, named("gone", 2), named("a", 2)],
+            &["a".to_string(), "b".to_string()],
+        );
+        let got = cache.snapshot();
+        let ids: Vec<_> = got.iter().map(|p| p.account_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"], "只留当前账号,按设置里的顺序");
+        assert_eq!(got[1].fetched_at, 1, "失败保留上一次成功的数据");
+        assert_eq!(got[1].error.as_deref(), Some("http 500"));
     }
 
     /// 内置 StepFun 两条凭据都挂在账号上,查询时不会去拼 Cookie 名字。

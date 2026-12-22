@@ -104,10 +104,16 @@ pub struct ScanCtx<'a> {
 
 | Agent | 版本 | Agent | 版本 |
 |---|---|---|---|
-| DSH | 5 | Cursor | 2 |
-| Codex | 3 | OpenCode | 2 |
-| ZCode | 3 | Grok | 2 |
-| Claude Code | 1 | Pi | 1 |
+| DSH | 7 | Cursor | 2 |
+| Codex | 5 | OpenCode | 3 |
+| ZCode | 6 | Grok | 2 |
+| Claude Code | 3 | Pi | 2 |
+
+**重建与已清掉的日志**(`lost_history.rs`):Claude Code、Codex、ZCode 及跟随它们的自定义 Agent,
+重建时按"日志还在不在"处理。日志都在的,以重算结果为准;日志已经没了的,保留旧数字和会话。
+受影响的日子按 `重算 + max(0, 旧值 − 现存日志上次入库时的贡献)` 合并,所以新用量不会漏,也不会叠加。
+丢失日志的游标继续留在 `file_cursors`,之后再重建仍认得出。Codex 归档、续接(新文件含全部历史)不算丢。
+新增会被外部清理日志的格式时,实现 `log_format()` 并让解析器支持 `ScanCtx::upto`。
 
 ### 4.2 数据模型
 
@@ -162,8 +168,8 @@ pub struct UsageRecord {
 
 - **token 数仍以 `usage_daily` 为准**,峰谷只改单价不改数量 —— 所以加峰谷前后
   日总额的 token 数逐位一致(有单测锁住这一点)。
-- `p` 从 `usage_hourly` 算:按 `(date, model, provider)` 加权聚合,取每个桶的
-  四类 token 峰值占比(`peak::PeakShares`);区间聚合(不逐日)时回退到该模型的
+- `p` 从 `usage_hourly` 算:按 `(date, model, provider)` 聚合,输入/输出/缓存读/缓存写
+  **各按自己的 token 量**算峰值占比(`peak::PeakShares`),互不影响;区间聚合(不逐日)时回退到该模型的
   整体占比。**本机 hourly 与 daily 差 8%**(hourly 缺近期日),所以绝不拿 hourly
   出总额。
 - 时区换算在 **Rust 里用 chrono 做**(本地 date+hour → 北京时间 → 判工作日
@@ -214,9 +220,9 @@ pub struct UsageRecord {
 ### 5.2 Claude Code
 | 项 | 内容 |
 |---|---|
-| 数据源 | `~/.claude/projects/<编码路径>/*.jsonl`(append-only) |
+| 数据源 | `~/.claude/projects/<编码路径>/<会话>.jsonl`,以及子代理的 `<会话>/subagents/**/*.jsonl`(均 append-only;子代理用量归到父会话) |
 | 格式 | JSONL,`message.usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens }` |
-| 解析要点 | **必须去重**:流式写盘会产生同 `message.id + requestId` 的重复条目;append-only → 按 offset 增量续读 |
+| 解析要点 | **必须去重**:流式写盘会产生同 `message.id + requestId` 的重复条目;append-only → 按 offset 增量续读。子代理日志开头会带一段历史副本,所以还要**跨文件去重**(`state.recent` 按消息时间留最近 2048 条) |
 | 自带成本 | 无(靠定价表) |
 
 ### 5.3 Codex CLI

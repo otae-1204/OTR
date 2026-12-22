@@ -10,7 +10,7 @@ import { SectionCard, Toggle } from "./SettingsUI";
 
 export function AppearanceSection({
   settings,
-  setSettings,
+  save,
   persist,
   onDataChanged,
   appVersion,
@@ -18,8 +18,8 @@ export function AppearanceSection({
   confirm,
 }: {
   settings: AppSettings | null;
-  setSettings: (next: AppSettings) => void;
-  persist: (next: AppSettings) => Promise<void>;
+  save: (next: AppSettings) => Promise<boolean>;
+  persist: (next: AppSettings) => Promise<boolean>;
   onDataChanged: () => void;
   appVersion: string;
   updateLatest: string | null;
@@ -38,8 +38,7 @@ export function AppearanceSection({
     const outcome = themeCtx.setMode(mode);
     if (settings) {
       const next = { ...settings, preferredMode: outcome.preferredMode, theme: outcome.mode };
-      setSettings(next);
-      void api.saveSettings(next).catch(() => undefined);
+      void save(next);
     }
   };
 
@@ -52,8 +51,7 @@ export function AppearanceSection({
         preferredMode: outcome.preferredMode,
         theme: outcome.mode,
       };
-      setSettings(next);
-      void api.saveSettings(next).catch(() => undefined);
+      void save(next);
     }
   };
 

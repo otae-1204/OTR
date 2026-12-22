@@ -710,6 +710,7 @@ mod tests {
         ScanCtx {
             full: true,
             force_full: false,
+            upto: None,
             cursors,
             state,
         }

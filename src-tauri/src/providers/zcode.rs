@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::lost_history::LogFormat;
 use crate::model::{iso_to_ms, plausible_gen_ms, UsageRecord};
 use crate::paths;
 use crate::providers::jsonl_util::{self, u64f};
@@ -20,7 +21,8 @@ const AGENT: &str = "zcode";
 /// v3: inputTokens 含缓存读和缓存写,两栏都要减掉,否则缓存写会再加一次。
 /// v4: 用 startedAt/completedAt 记生成耗时,用来算 token/s。
 /// v5: 这段是整段请求（含首字等待），记成估算速度，不和真实吐字混在一起。
-pub const PARSER_VERSION: u64 = 5;
+/// v6: 单次扫描内去重不再截断;重建一次以纠正已经入库的重复。
+pub const PARSER_VERSION: u64 = 6;
 
 /// 跨扫描保留的 requestId 上限;rollout 与 transcript 分属不同文件,
 /// 同一调用可能落在两次扫描里,单次 HashSet 挡不住。
@@ -33,11 +35,14 @@ struct ZcodeState {
     recent: Vec<String>,
 }
 
-/// 有界去重窗口:HashSet 查重 + VecDeque 维持插入顺序,超出上限丢最旧的。
+/// 去重窗口:HashSet 查重 + Vec 维持插入顺序。
+///
+/// 上限只在落盘时生效。扫描途中就截断的话,一次扫描超过上限(全量重建很容易)时,
+/// rollout 里靠前的 requestId 已被挤掉,后面 transcript 里的同一调用会再计一次。
 #[derive(Default)]
 struct SeenWindow {
     set: HashSet<String>,
-    order: std::collections::VecDeque<String>,
+    order: Vec<String>,
 }
 
 impl SeenWindow {
@@ -51,12 +56,7 @@ impl SeenWindow {
 
     fn insert(&mut self, id: String) {
         if self.set.insert(id.clone()) {
-            self.order.push_back(id);
-            while self.order.len() > RECENT_CAP {
-                if let Some(old) = self.order.pop_front() {
-                    self.set.remove(&old);
-                }
-            }
+            self.order.push(id);
         }
     }
 
@@ -64,8 +64,9 @@ impl SeenWindow {
         self.set.contains(id)
     }
 
-    fn into_recent(self) -> Vec<String> {
-        self.order.into_iter().collect()
+    /// 要落盘的部分:只留最近的 RECENT_CAP 条,否则 kv 会无限增长
+    fn into_recent(mut self) -> Vec<String> {
+        self.order.split_off(self.order.len().saturating_sub(RECENT_CAP))
     }
 }
 
@@ -88,6 +89,10 @@ impl AgentProvider for ZcodeProvider {
 
     fn parser_version(&self) -> u64 {
         PARSER_VERSION
+    }
+
+    fn log_format(&self) -> Option<LogFormat> {
+        Some(LogFormat::Zcode)
     }
 
     fn scan(&self, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
@@ -159,8 +164,11 @@ fn scan_file(
     out: &mut Vec<UsageRecord>,
 ) -> Result<()> {
     let key = path.to_string_lossy().to_string();
+    let Some(limit) = ctx.read_limit(&key) else {
+        return Ok(());
+    };
     let mut cursor = ctx.cursors.get(&key).cloned().unwrap_or_default();
-    let Some(update) = jsonl_util::read_appended(path, cursor.offset)? else {
+    let Some(update) = jsonl_util::read_range(path, cursor.offset, limit)? else {
         return Ok(());
     };
     if update.truncated {
@@ -177,6 +185,12 @@ fn scan_file(
             .map(|s| s.trim_start_matches("model-io-").to_string())
     };
 
+    // 记下这份日志的用量归到了哪些会话:日志被清掉后要靠它找回受影响的日子。
+    // 旧游标没有这份名单,中途开始记会不全,等下次从头读时再补。
+    let mut sessions: Option<Vec<String>> = match cursor.extra.get("sessions") {
+        Some(list) => serde_json::from_value(list.clone()).ok(),
+        None => (cursor.offset == 0).then(Vec::new),
+    };
     for line in &update.lines {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -243,6 +257,12 @@ fn scan_file(
         }
         seen.insert(dedup);
 
+        if let (Some(list), Some(id)) = (sessions.as_mut(), &session_id) {
+            if !list.contains(id) {
+                list.push(id.clone());
+            }
+        }
+
         let (gen_output, gen_ms, gen_samples) = request_speed(&v, output);
         let r = UsageRecord {
             agent: agent.into(),
@@ -267,6 +287,9 @@ fn scan_file(
     cursor.offset = update.new_offset;
     cursor.size = update.size;
     cursor.mtime_ms = jsonl_util::file_mtime_ms(path);
+    if let Some(list) = sessions {
+        cursor.extra["sessions"] = serde_json::json!(list);
+    }
     ctx.cursors.insert(key, cursor);
     Ok(())
 }
@@ -463,6 +486,7 @@ mod tests {
         let mut ctx = ScanCtx {
             full: true,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };
@@ -621,6 +645,7 @@ mod window_tests {
         for i in 0..RECENT_CAP + 50 {
             window.insert(format!("r:{i}"));
         }
+        assert!(window.contains("r:0"), "单次扫描内不能丢掉早先见过的 id");
         let recent = window.into_recent();
         assert_eq!(recent.len(), RECENT_CAP, "窗口必须封顶,否则 kv 无限增长");
         assert_eq!(recent.last().unwrap(), &format!("r:{}", RECENT_CAP + 49));

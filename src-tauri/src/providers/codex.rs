@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::lost_history::LogFormat;
 use crate::model::{iso_to_ms, now_ms, plausible_gen_ms, UsageRecord};
 use crate::paths;
 use crate::providers::jsonl_util::{self, u64f};
@@ -15,7 +16,8 @@ pub struct CodexProvider;
 const AGENT: &str = "codex";
 /// v3: 累计值没动时不再把重复的 last_token_usage 再记一笔。
 /// v4: 用回合起点到 token_count 的整段时间记估算速度（含首字等待）。
-pub const PARSER_VERSION: u64 = 4;
+/// v5: 归档沿用旧游标、续接不再重复计;重建一次以纠正已经入库的重复。
+pub const PARSER_VERSION: u64 = 5;
 
 impl AgentProvider for CodexProvider {
     fn id(&self) -> &str {
@@ -38,6 +40,10 @@ impl AgentProvider for CodexProvider {
         PARSER_VERSION
     }
 
+    fn log_format(&self) -> Option<LogFormat> {
+        Some(LogFormat::Codex)
+    }
+
     fn scan(&self, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
         scan_roots(
             &[paths::codex_sessions(), paths::codex_archived_sessions()],
@@ -56,12 +62,14 @@ pub fn scan_roots(roots: &[PathBuf], agent: &str, ctx: &mut ScanCtx) -> Result<V
     // codex resume 会在新 rollout 文件里重放整个会话历史,同一 thread 的旧副本
     // 若一起统计就会双计(CC-Switch 同款处理):按文件名尾部的 thread uuid 分组,
     // 每组只保留文件名最新(时间戳即字典序最大)的一份。
+    // 先比文件名、再比路径:直接比完整路径时 sessions/ 恒大于 archived_sessions/,
+    // 续接出来的新文件一归档,就会改选留在 sessions/ 里的旧副本。
     let mut groups: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
     for f in files {
         match thread_id_from_filename(&f) {
             Some(tid) => {
                 let e = groups.entry(tid).or_insert_with(|| f.clone());
-                if f > *e {
+                if (f.file_name(), &f) > (e.file_name(), &*e) {
                     *e = f;
                 }
             }
@@ -71,7 +79,11 @@ pub fn scan_roots(roots: &[PathBuf], agent: &str, ctx: &mut ScanCtx) -> Result<V
             }
         }
     }
-    let selected: Vec<PathBuf> = groups.into_values().collect();
+    let selected: Vec<PathBuf> = match ctx.upto {
+        None => groups.into_values().collect(),
+        // 点名要读的就是当时计过的那几份,不再按 thread 挑最新
+        Some(limits) => limits.keys().map(PathBuf::from).collect(),
+    };
     let mut records = Vec::new();
     // 派生会话整轮只汇总成一行日志:以前是每个文件打一条,一次全量扫描能刷几十行
     let mut derived = 0usize;
@@ -83,6 +95,11 @@ pub fn scan_roots(roots: &[PathBuf], agent: &str, ctx: &mut ScanCtx) -> Result<V
             derived += 1;
             derived_parents.insert(parent);
             continue;
+        }
+        if !adopt_thread_cursor(&file, ctx) {
+            // resume 换了新文件:里面重放了旧文件已入库的历史,无法精确扣减 → 整 Agent 重建
+            ctx.force_full = true;
+            return Ok(vec![]);
         }
         if let Err(e) = scan_file(&file, agent, ctx, &mut records) {
             eprintln!("[{}] {}: {}", agent, file.display(), e);
@@ -97,6 +114,42 @@ pub fn scan_roots(roots: &[PathBuf], agent: &str, ctx: &mut ScanCtx) -> Result<V
         );
     }
     Ok(records)
+}
+
+/// 选中的 rollout 还没有游标时,看同一 thread 是不是已经从别的文件统计过。
+/// 返回 false = 换成了另一份 rollout(resume 重放),调用方必须要求全量重建。
+///
+/// 游标按路径存,而 codex 归档只是把同一个文件搬到 archived_sessions/:
+/// 不把旧游标接过来就会从头再读一遍,整个会话双计。
+/// 全量重建时游标是空的,这里恒返回 true,不会反复触发重建。
+fn adopt_thread_cursor(file: &Path, ctx: &mut ScanCtx) -> bool {
+    let key = file.to_string_lossy().to_string();
+    if ctx.cursors.contains_key(&key) {
+        return true;
+    }
+    let Some(thread) = thread_id_from_filename(file) else {
+        return true;
+    };
+    let known: Vec<String> = ctx
+        .cursors
+        .keys()
+        .filter(|k| k.contains(&thread))
+        .filter(|k| thread_id_from_filename(Path::new(k)).as_deref() == Some(thread.as_str()))
+        .cloned()
+        .collect();
+    if known.is_empty() {
+        return true;
+    }
+    let same_file = known
+        .iter()
+        .find(|k| Path::new(k).file_name() == file.file_name());
+    match same_file.and_then(|old| ctx.cursors.remove(old)) {
+        Some(cursor) => {
+            ctx.cursors.insert(key, cursor);
+            true
+        }
+        None => false,
+    }
 }
 
 /// usage 对象的 5 个计数:(input, cached, output, cacheWrite, reasoning)。
@@ -167,7 +220,7 @@ fn session_meta_thread_info(path: &Path) -> Option<(Option<String>, Option<Strin
 }
 
 /// rollout-<时间戳>-<uuid>.jsonl → uuid(末 5 段);与 CC-Switch 的 thread_id 提取一致
-fn thread_id_from_filename(path: &Path) -> Option<String> {
+pub(crate) fn thread_id_from_filename(path: &Path) -> Option<String> {
     let stem = path.file_stem()?.to_str()?;
     let stem = stem.strip_prefix("rollout-")?;
     let parts: Vec<&str> = stem.split('-').collect();
@@ -188,8 +241,11 @@ fn scan_file(
     out: &mut Vec<UsageRecord>,
 ) -> Result<()> {
     let key = path.to_string_lossy().to_string();
+    let Some(limit) = ctx.read_limit(&key) else {
+        return Ok(());
+    };
     let mut cursor = ctx.cursors.get(&key).cloned().unwrap_or_default();
-    let Some(update) = jsonl_util::read_appended(path, cursor.offset)? else {
+    let Some(update) = jsonl_util::read_range(path, cursor.offset, limit)? else {
         return Ok(());
     };
     if update.truncated {
@@ -544,6 +600,7 @@ mod tests {
         let mut ctx = ScanCtx {
             full,
             force_full: false,
+            upto: None,
             cursors,
             state: &mut state,
         };
@@ -711,6 +768,7 @@ mod tests {
             let mut ctx = ScanCtx {
                 full: false,
                 force_full: false,
+                upto: None,
                 cursors: &mut cursors,
                 state: &mut state,
             };
@@ -725,6 +783,7 @@ mod tests {
         let mut ctx = ScanCtx {
             full: false,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };
@@ -749,6 +808,77 @@ mod tests {
         assert_eq!(records[0].est_output, 4);
         assert_eq!(records[0].est_ms, 2_000);
         assert_eq!(records[0].gen_ms, 0, "整段回合不是真实吐字速度");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    const THREAD: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// 两个根目录(sessions / archived_sessions)一起扫;返回 (输入合计, 是否要求重建)
+    fn scan_both(root: &PathBuf, cursors: &mut HashMap<String, FileCursor>) -> (u64, bool) {
+        let mut state = serde_json::Value::Null;
+        let mut ctx = ScanCtx {
+            full: false,
+            force_full: false,
+            upto: None,
+            cursors,
+            state: &mut state,
+        };
+        let roots = [root.join("sessions"), root.join("archived_sessions")];
+        let records = scan_roots(&roots, "codex", &mut ctx).unwrap();
+        (records.iter().map(|r| r.input_tokens).sum(), ctx.force_full)
+    }
+
+    /// 归档只是搬家:沿用旧游标,只计搬家后新增的部分,旧路径的游标不残留
+    #[test]
+    fn archiving_a_rollout_keeps_its_cursor() {
+        let root = fixture_root();
+        let name = format!("rollout-2026-08-31T07-53-17-{THREAD}.jsonl");
+        let (live, archived) = (root.join("sessions"), root.join("archived_sessions"));
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let mut file = fs::File::create(live.join(&name)).unwrap();
+        write_fixture(&mut file, "gpt-5.6-sol", 500);
+        drop(file);
+        let mut cursors = HashMap::new();
+        assert_eq!(scan_both(&root, &mut cursors), (500, false));
+
+        fs::rename(live.join(&name), archived.join(&name)).unwrap();
+        assert_eq!(scan_both(&root, &mut cursors), (0, false));
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(archived.join(&name))
+            .unwrap();
+        write_token_count(&mut file, "2026-08-31T07:54:00.000Z", 7, 1);
+        assert_eq!(scan_both(&root, &mut cursors), (7, false));
+        assert_eq!(cursors.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// resume 写出新文件并重放历史:增量要求重建,重建只计新文件那一份;
+    /// 之后新文件即使被归档,也不会改选留在 sessions/ 里的旧副本
+    #[test]
+    fn resumed_thread_rebuilds_instead_of_adding_the_replay() {
+        let root = fixture_root();
+        let (live, archived) = (root.join("sessions"), root.join("archived_sessions"));
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let old = live.join(format!("rollout-2026-08-31T07-53-17-{THREAD}.jsonl"));
+        write_fixture(&mut fs::File::create(&old).unwrap(), "gpt-5.6-sol", 500);
+        let mut cursors = HashMap::new();
+        assert_eq!(scan_both(&root, &mut cursors), (500, false));
+
+        let name = format!("rollout-2026-09-01T09-00-00-{THREAD}.jsonl");
+        let mut file = fs::File::create(live.join(&name)).unwrap();
+        write_fixture(&mut file, "gpt-5.6-sol", 500);
+        write_token_count(&mut file, "2026-09-01T09:00:10.000Z", 100, 1);
+        drop(file);
+        assert_eq!(scan_both(&root, &mut cursors), (0, true));
+        // 编排层收到要求后清空游标重跑
+        cursors.clear();
+        assert_eq!(scan_both(&root, &mut cursors), (600, false));
+
+        fs::rename(live.join(&name), archived.join(&name)).unwrap();
+        assert_eq!(scan_both(&root, &mut cursors), (0, false));
         fs::remove_dir_all(root).unwrap();
     }
 }

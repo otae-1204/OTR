@@ -206,6 +206,7 @@ mod tests {
             let mut c = ScanCtx {
                 full: false,
                 force_full: false,
+                upto: None,
                 cursors: &mut cursors,
                 state: &mut state,
             };
@@ -224,6 +225,7 @@ mod tests {
             let mut c = ScanCtx {
                 full: false,
                 force_full: false,
+                upto: None,
                 cursors: &mut cursors,
                 state: &mut state,
             };
@@ -246,6 +248,7 @@ mod tests {
             let mut c = ScanCtx {
                 full: false,
                 force_full: false,
+                upto: None,
                 cursors: &mut cursors,
                 state: &mut state,
             };
@@ -259,6 +262,7 @@ mod tests {
         let mut c = ScanCtx {
             full: false,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };
@@ -281,6 +285,7 @@ mod tests {
         let mut c = ScanCtx {
             full: false,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };

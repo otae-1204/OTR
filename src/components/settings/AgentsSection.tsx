@@ -60,7 +60,7 @@ export function AgentsSection({
 }: {
   agents: AgentStatus[];
   settings: AppSettings | null;
-  persist: (next: AppSettings) => Promise<void>;
+  persist: (next: AppSettings) => Promise<boolean>;
   confirm: (options: ConfirmOptions) => Promise<boolean>;
 }) {
   const themeCtx = useTheme();
@@ -119,7 +119,7 @@ export function AgentsSection({
     void persist({ ...settings, enabledAgents: [...enabled] });
   };
 
-  const addCustom = () => {
+  const addCustom = async () => {
     if (!settings) return;
     const name = cName.trim();
     const dir = cDir.trim().replace(/[/\\]+$/, "");
@@ -145,13 +145,15 @@ export function AgentsSection({
       kind: cKind,
       dir,
     };
-    setCName("");
-    setCDir("");
-    void persist({
+    const ok = await persist({
       ...settings,
       customAgents: [...settings.customAgents, cfg],
       enabledAgents: [...settings.enabledAgents, cfg.id],
     });
+    // 没存上就留着填好的内容,方便直接再点一次
+    if (!ok) return;
+    setCName("");
+    setCDir("");
   };
 
   const removeCustom = async (id: string) => {

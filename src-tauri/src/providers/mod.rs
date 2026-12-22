@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::lost_history::LogFormat;
 use crate::model::UsageRecord;
 use crate::settings::Settings;
 
@@ -20,7 +21,7 @@ pub mod pi;
 pub mod zcode;
 
 /// 单个文件的增量解析游标;extra 存放 Provider 自定义状态(如 Codex 的累计值)
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FileCursor {
     #[serde(default)]
@@ -38,6 +39,9 @@ pub struct ScanCtx<'a> {
     /// 出口标志:解析器发现数据源被截断/重写,本次增量不可信,
     /// 要求编排层丢弃本批记录并以全量重建的方式重跑一次。
     pub force_full: bool,
+    /// Some = 只重读这些文件、各读到指定字节,用来算"现存日志当时贡献了多少"
+    /// (见 lost_history)。只有声明了 `log_format` 的 Provider 会遇到。
+    pub upto: Option<&'a HashMap<String, u64>>,
     pub cursors: &'a mut HashMap<String, FileCursor>,
     /// Provider 级持久化状态(DSH/OpenCode 用它存绝对值 diff 基准)
     pub state: &'a mut serde_json::Value,
@@ -80,8 +84,24 @@ pub trait AgentProvider: Send + Sync {
         None
     }
 
+    /// 日志会被外部清理、重建时要保住历史的 Provider 声明自己的日志格式;
+    /// None = 重建完全以重算结果为准。
+    fn log_format(&self) -> Option<LogFormat> {
+        None
+    }
+
     /// 增量扫描;full 时外部已重置游标与状态,Provider 自然输出全量
     fn scan(&self, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>>;
+}
+
+impl ScanCtx<'_> {
+    /// 这个文件读到哪:外层 None = 本次不读它;内层 None = 读到末尾
+    pub fn read_limit(&self, path: &str) -> Option<Option<u64>> {
+        match self.upto {
+            None => Some(None),
+            Some(limits) => limits.get(path).map(|n| Some(*n)),
+        }
+    }
 }
 
 /// 内置 Provider

@@ -24,19 +24,43 @@ pub struct PeakShare {
     pub cache_write: f64,
 }
 
-impl PeakShare {
-    /// 按类型加权合并:同桶内多行(不同小时)按各自的 token 量合成一个占比
-    fn weighted(&self, other: &PeakShare, w: f64, ow: f64) -> PeakShare {
-        let total = w + ow;
-        if total <= 0.0 {
-            return PeakShare::default();
+/// 四类 token 各自的累计量,顺序:输入 / 输出 / 缓存读 / 缓存写
+type TokenAmounts = [f64; 4];
+
+/// 一个桶里四类 token 各自的总量与高峰量。
+///
+/// 四类必须分开累计:以前每小时只有一个"四类合计"当权重,缓存读往往占九成以上,
+/// 输出的占比就被缓存读的时段分布带着走 —— 平价时段的输出也会按高峰价算。
+#[derive(Debug, Clone, Copy, Default)]
+struct PeakTally {
+    peak: TokenAmounts,
+    total: TokenAmounts,
+}
+
+impl PeakTally {
+    fn add(&mut self, on: bool, tokens: TokenAmounts) {
+        for (i, amount) in tokens.into_iter().enumerate() {
+            self.total[i] += amount;
+            if on {
+                self.peak[i] += amount;
+            }
         }
-        let mix = |a: f64, b: f64| (a * w + b * ow) / total;
+    }
+
+    /// 四类各自的高峰占比;某一类没有小时数据时取 `fallback` 里的同一类
+    fn share(&self, fallback: PeakShare) -> PeakShare {
+        let ratio = |i: usize, other: f64| {
+            if self.total[i] > 0.0 {
+                self.peak[i] / self.total[i]
+            } else {
+                other
+            }
+        };
         PeakShare {
-            input: mix(self.input, other.input),
-            output: mix(self.output, other.output),
-            cache_read: mix(self.cache_read, other.cache_read),
-            cache_write: mix(self.cache_write, other.cache_write),
+            input: ratio(0, fallback.input),
+            output: ratio(1, fallback.output),
+            cache_read: ratio(2, fallback.cache_read),
+            cache_write: ratio(3, fallback.cache_write),
         }
     }
 }
@@ -44,49 +68,41 @@ impl PeakShare {
 /// 按 (date, model, provider) 索引的峰值占比表
 #[derive(Debug, Default)]
 pub struct PeakShares {
-    by_bucket: HashMap<(String, String, String), PeakShare>,
-    bucket_weight: HashMap<(String, String, String), f64>,
+    by_bucket: HashMap<(String, String, String), PeakTally>,
     /// 兜底:某模型在整个查询区间里的整体占比(该桶没有小时数据时用)
-    by_model: HashMap<String, PeakShare>,
-    model_weight: HashMap<String, f64>,
+    by_model: HashMap<String, PeakTally>,
 }
 
 impl PeakShares {
-    /// 某桶的峰值占比。桶没有小时数据 → 回退到该模型的区间整体占比;
+    /// 某桶的峰值占比。桶(或桶里某一类 token)没有小时数据 → 回退到该模型的区间整体占比;
     /// 该模型完全没有小时数据 → 全平价(p=0),与加峰谷之前逐位一致。
     pub fn get(&self, date: &str, model: &str, provider: &str) -> PeakShare {
-        if let Some(s) = self
+        let fallback = self.model_share(model);
+        match self
             .by_bucket
             .get(&(date.to_string(), model.to_string(), provider.to_string()))
         {
-            return *s;
+            Some(tally) => tally.share(fallback),
+            None => fallback,
         }
-        self.by_model.get(model).copied().unwrap_or_default()
     }
 
     /// 该模型在整个区间里的整体峰值占比(明细表按会话聚合、拿不到逐日桶时用)。
     /// 与逐桶取值同源同口径,只是分辨率粗一档。
     pub fn model_share(&self, model: &str) -> PeakShare {
-        self.by_model.get(model).copied().unwrap_or_default()
+        self.by_model
+            .get(model)
+            .map(|tally| tally.share(PeakShare::default()))
+            .unwrap_or_default()
     }
 
-    /// 并入一个小时的观测(供 Store 从按小时表构建)
-    pub fn add_public(&mut self, date: &str, model: &str, provider: &str, share: PeakShare, weight: f64) {
-        self.add(date, model, provider, share, weight);
-    }
-
-    /// 并入一个小时的观测:share 是该小时的峰值占比(0 或 1),weight 是它的 token 量
-    fn add(&mut self, date: &str, model: &str, provider: &str, share: PeakShare, weight: f64) {
-        let bucket = (date.to_string(), model.to_string(), provider.to_string());
-        let prev = self.bucket_weight.get(&bucket).copied().unwrap_or(0.0);
-        let entry = self.by_bucket.entry(bucket.clone()).or_default();
-        *entry = entry.weighted(&share, prev, weight);
-        self.bucket_weight.insert(bucket, prev + weight);
-
-        let mw = self.model_weight.get(model).copied().unwrap_or(0.0);
-        let m = self.by_model.entry(model.to_string()).or_default();
-        *m = m.weighted(&share, mw, weight);
-        self.model_weight.insert(model.to_string(), mw + weight);
+    /// 并入一个小时的观测:on = 该小时是否高峰,tokens = 四类 token 各自的量
+    pub fn add(&mut self, date: &str, model: &str, provider: &str, on: bool, tokens: TokenAmounts) {
+        self.by_bucket
+            .entry((date.to_string(), model.to_string(), provider.to_string()))
+            .or_default()
+            .add(on, tokens);
+        self.by_model.entry(model.to_string()).or_default().add(on, tokens);
     }
 }
 
@@ -149,10 +165,8 @@ mod tests {
     #[test]
     fn shares_merge_weighted_by_token_volume() {
         let mut s = PeakShares::default();
-        let peak = PeakShare { input: 1.0, output: 1.0, cache_read: 1.0, cache_write: 1.0 };
-        let off = PeakShare::default();
-        s.add("2026-09-21", "m", "p", peak, 30.0);
-        s.add("2026-09-21", "m", "p", off, 10.0);
+        s.add("2026-09-21", "m", "p", true, [30.0; 4]);
+        s.add("2026-09-21", "m", "p", false, [10.0; 4]);
         let got = s.get("2026-09-21", "m", "p");
         assert!((got.input - 0.75).abs() < 1e-9, "got {got:?}");
         assert!((got.output - 0.75).abs() < 1e-9);
@@ -162,8 +176,7 @@ mod tests {
     #[test]
     fn missing_buckets_fall_back_then_to_zero() {
         let mut s = PeakShares::default();
-        let peak = PeakShare { input: 1.0, output: 1.0, cache_read: 1.0, cache_write: 1.0 };
-        s.add("2026-09-21", "m", "p", peak, 10.0);
+        s.add("2026-09-21", "m", "p", true, [10.0; 4]);
         assert_eq!(
             s.get("2026-09-21", "m", "p").input,
             1.0,
@@ -185,13 +198,26 @@ mod tests {
     #[test]
     fn same_bucket_merges_across_hours() {
         let mut s = PeakShares::default();
-        let peak = PeakShare { input: 1.0, output: 1.0, cache_read: 1.0, cache_write: 1.0 };
-        let off = PeakShare::default();
-        s.add("2026-09-21", "m", "p", peak, 3.0);
-        s.add("2026-09-21", "m", "p", off, 1.0);
-        s.add("2026-09-21", "m", "p", peak, 4.0);
+        s.add("2026-09-21", "m", "p", true, [3.0; 4]);
+        s.add("2026-09-21", "m", "p", false, [1.0; 4]);
+        s.add("2026-09-21", "m", "p", true, [4.0; 4]);
         // 高峰 7 / 总 8
         let got = s.get("2026-09-21", "m", "p");
         assert!((got.input - 0.875).abs() < 1e-9, "got {got:?}");
+    }
+
+    /// 四类各自加权:输出全在平价时段,就不能被高峰时段的大量缓存读带高
+    #[test]
+    fn each_token_kind_is_weighted_by_its_own_volume() {
+        let mut s = PeakShares::default();
+        s.add("2026-09-21", "m", "p", true, [0.0, 0.0, 1000.0, 0.0]);
+        s.add("2026-09-21", "m", "p", false, [30.0, 100.0, 0.0, 0.0]);
+        s.add("2026-09-21", "m", "p", true, [10.0, 0.0, 0.0, 0.0]);
+        for got in [s.get("2026-09-21", "m", "p"), s.model_share("m")] {
+            assert_eq!(got.output, 0.0, "got {got:?}");
+            assert_eq!(got.cache_read, 1.0);
+            assert_eq!(got.input, 0.25);
+            assert_eq!(got.cache_write, 0.0, "没有数据的那一类按平价");
+        }
     }
 }

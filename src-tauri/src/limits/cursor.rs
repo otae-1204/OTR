@@ -189,6 +189,12 @@ pub fn fetch_from_home(home: &std::path::Path) -> ProviderLimits {
             out.error = Some("Cursor 登录态已加密,本机解密失败".into());
             return out;
         }
+        AccessToken::Unreadable => {
+            let mut out = ProviderLimits::new("cursor", "Cursor", "cursor");
+            out.configured = true;
+            out.error = Some("Cursor 登录态暂时无法读取".into());
+            return out;
+        }
         AccessToken::Missing => {
             return ProviderLimits::unconfigured(
                 "cursor",

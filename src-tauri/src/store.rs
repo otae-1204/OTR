@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
 
+use crate::lost_history::LostHistory;
 use crate::error::Result;
 use crate::model::{
     local_date, local_hour, now_ms, today_str, AgentSlice, DailyUsage, HourProfile, ModelSlice,
@@ -12,7 +13,7 @@ use crate::model::{
 use crate::providers::FileCursor;
 use crate::settings::PriceEntry;
 
-const SCHEMA: &str = r#"
+pub(crate) const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS usage_daily (
   agent TEXT NOT NULL, date TEXT NOT NULL,
@@ -109,7 +110,7 @@ ON CONFLICT(agent,date,hour,model,provider) DO UPDATE SET
   cost = cost + excluded.cost
 "#;
 
-const SQL_META_UPSERT: &str = r#"
+pub(crate) const SQL_META_UPSERT: &str = r#"
 INSERT INTO session_meta (agent,session_id,project,title,started_at,last_active)
 VALUES (?1,?2,?3,?4,?5,?6)
 ON CONFLICT(agent,session_id) DO UPDATE SET
@@ -159,9 +160,9 @@ fn bump_data_version(tx: &rusqlite::Transaction) -> Result<()> {
 }
 
 /// 把一批增量记录写入按天/按小时/会话/元数据表。
-/// 调用方负责事务边界与提交(apply_records 累加、replace_agent 先清后写)。
+/// 调用方负责事务边界与提交(apply_scan 累加、replace_agent 先清后写)。
 /// 返回**实际写出的行数**:0 表示这批记录什么都没动(扫描很安静时不该推版本号)。
-fn write_records(
+pub(crate) fn write_records(
     tx: &rusqlite::Transaction,
     records: &[crate::model::UsageRecord],
 ) -> Result<usize> {
@@ -284,6 +285,24 @@ fn write_records(
     Ok(n)
 }
 
+/// 单独写与事务内写共用一份 SQL(Transaction 可以当 Connection 用)
+fn upsert_cursor(conn: &Connection, agent: &str, path: &str, cursor: &FileCursor) -> Result<()> {
+    conn.execute(
+        "INSERT INTO file_cursors (agent, path, data) VALUES (?1, ?2, ?3)
+         ON CONFLICT(agent, path) DO UPDATE SET data = excluded.data",
+        params![agent, path, serde_json::to_string(cursor)?],
+    )?;
+    Ok(())
+}
+
+fn upsert_kv(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 /// 成本口径(全应用唯一一套):**定价表为权威**。
 ///
 /// 1. 模型在 settings.pricing 里有定价 → 按 tokens × 单价 × 汇率重算,**覆盖**自带成本;
@@ -393,11 +412,37 @@ impl Store {
         Ok(())
     }
 
-    /// 记录均为增量语义,分别累加进按天/按小时/会话表;整体包在一个事务里。
-    pub fn apply_records(&self, records: &[crate::model::UsageRecord]) -> Result<usize> {
+    /// 增量扫描落库:用量、变过的游标、消失的游标、变过的 state 在**同一个事务**里提交。
+    ///
+    /// 以前用量先提交,游标和 state 再逐条单独写、失败还被吞掉:中间断电或写盘失败,
+    /// 库里就是"用量已加、游标没动",重启后同一段日志会再加一次。
+    /// 调用方只传真正变过的部分;四样都空就不开事务,安静的扫描不碰磁盘。
+    pub fn apply_scan(
+        &self,
+        agent: &str,
+        records: &[crate::model::UsageRecord],
+        cursors: &[(String, FileCursor)],
+        removed: &[String],
+        state: Option<&serde_json::Value>,
+    ) -> Result<usize> {
+        if records.is_empty() && cursors.is_empty() && removed.is_empty() && state.is_none() {
+            return Ok(0);
+        }
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let n = write_records(&tx, records)?;
+        for (path, cursor) in cursors {
+            upsert_cursor(&tx, agent, path, cursor)?;
+        }
+        for path in removed {
+            tx.execute(
+                "DELETE FROM file_cursors WHERE agent=?1 AND path=?2",
+                params![agent, path],
+            )?;
+        }
+        if let Some(state) = state {
+            upsert_kv(&tx, &format!("state:{agent}"), &serde_json::to_string(state)?)?;
+        }
         if n > 0 {
             bump_data_version(&tx)?;
         }
@@ -413,15 +458,20 @@ impl Store {
     /// (旧日志被重写、已不含早期事件)一次全量重建就把那些日期的按天**和**按小时
     /// 数据一起抹掉 —— 而且因为日志里已经没有了,再也无法重建。
     /// 现在覆盖不到的日期不动,重建只影响它真正重读过的那些日子。
+    ///
+    /// `lost`:日志已被清掉、要保住的那部分历史(见 `lost_history`);None = 完全按重算结果。
     pub fn replace_agent(
         &self,
         agent: &str,
         records: &[crate::model::UsageRecord],
         cursors: &HashMap<String, FileCursor>,
         state: &serde_json::Value,
+        lost: Option<&LostHistory>,
     ) -> Result<usize> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        // 要在清表之前算:它读的是旧值
+        let carry = lost.map(|l| l.collect(&tx, agent)).transpose()?;
         // 本次扫描**会写进按天或按小时表**的日期:只有这些日期允许被替换。
         // 判据与 write_records 对齐 —— 两个表都不写的记录(如只进会话表的 projcache)
         // 不能让它把那个日期的历史删掉。空集时 json_each 不产生行 → 一条都不删。
@@ -440,6 +490,10 @@ impl Store {
             } else if r.writes_speed() {
                 speed_dates.insert(date);
             }
+        }
+        if let Some(carry) = &carry {
+            usage_dates.extend(carry.dates.iter().cloned());
+            speed_dates.extend(carry.dates.iter().cloned());
         }
         let usage_json = serde_json::to_string(&usage_dates)?;
         let speed_json = serde_json::to_string(&speed_dates)?;
@@ -462,17 +516,13 @@ impl Store {
             tx.execute(sql, params![agent])?;
         }
         let n = write_records(&tx, records)?;
-        for (path, cursor) in cursors {
-            tx.execute(
-                "INSERT INTO file_cursors (agent, path, data) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(agent, path) DO UPDATE SET data = excluded.data",
-                params![agent, path, serde_json::to_string(cursor)?],
-            )?;
+        if let Some(carry) = &carry {
+            carry.restore(&tx, agent)?;
         }
-        tx.execute(
-            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![format!("state:{}", agent), serde_json::to_string(state)?],
-        )?;
+        for (path, cursor) in cursors {
+            upsert_cursor(&tx, agent, path, cursor)?;
+        }
+        upsert_kv(&tx, &format!("state:{agent}"), &serde_json::to_string(state)?)?;
         // 全量重建本身就是一次数据变更(哪怕结果恰好为空),必须让前端重拉
         bump_data_version(&tx)?;
         tx.commit()?;
@@ -790,7 +840,6 @@ impl Store {
                 .map(|(model, totals)| ModelSlice { model, totals })
                 .collect();
             list.sort_by(|a, b| b.totals.total_tokens.cmp(&a.totals.total_tokens));
-            list.truncate(12);
             list
         };
         let by_agent: Vec<AgentSlice> = {
@@ -851,21 +900,13 @@ impl Store {
             let (date, hour, model, provider, input, output, cr, cw) = row?;
             // 该小时整体落在高峰或整体落在平价 —— 一小时就是一个档,没有"部分高峰"
             let on = crate::peak::is_peak_hour(&date, hour);
-            let share = if on {
-                crate::peak::PeakShare {
-                    input: 1.0,
-                    output: 1.0,
-                    cache_read: 1.0,
-                    cache_write: 1.0,
-                }
-            } else {
-                crate::peak::PeakShare::default()
-            };
-            let weight = (input + output + cr + cw) as f64;
-            if weight <= 0.0 {
-                continue;
-            }
-            shares.add_public(&date, &model, &provider, share, weight);
+            shares.add(
+                &date,
+                &model,
+                &provider,
+                on,
+                [input as f64, output as f64, cr as f64, cw as f64],
+            );
         }
         Ok(shares)
     }
@@ -1160,14 +1201,9 @@ impl Store {
 
     // ---------- 游标 / KV ----------
 
-    pub fn set_cursor(&self, agent: &str, path: &str, cursor: &FileCursor) -> Result<()> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO file_cursors (agent, path, data) VALUES (?1, ?2, ?3)
-             ON CONFLICT(agent, path) DO UPDATE SET data = excluded.data",
-            params![agent, path, serde_json::to_string(cursor)?],
-        )?;
-        Ok(())
+    /// 会话 → 已入库用量的起止,重建时用来圈出丢失日志影响的日子
+    pub fn session_spans(&self, agent: &str) -> Result<HashMap<String, crate::lost_history::Span>> {
+        crate::lost_history::session_spans(&self.conn(), agent)
     }
 
     pub fn load_cursors(&self, agent: &str) -> HashMap<String, FileCursor> {
@@ -1190,12 +1226,7 @@ impl Store {
     }
 
     pub fn set_kv(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![key, value],
-        )?;
-        Ok(())
+        upsert_kv(&self.conn(), key, value)
     }
 
     pub fn get_kv(&self, key: &str) -> Option<String> {
@@ -1376,6 +1407,11 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// 只写用量、不带游标的一次增量扫描
+    fn apply(store: &Store, records: &[crate::model::UsageRecord]) {
+        store.apply_scan("dsh", records, &[], &[], None).unwrap();
+    }
+
     fn temp_db() -> std::path::PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1401,7 +1437,7 @@ mod tests {
         let path = temp_db();
         let store = Store::open(&path).unwrap();
         let recs: Vec<UsageRecord> = (0..3).map(|_| record()).collect();
-        store.apply_records(&recs).unwrap();
+        apply(&store, &recs);
         let date = crate::model::local_date(1_780_000_000_000);
         assert_eq!(store.totals_for_date(&date).unwrap().input_tokens, 30);
 
@@ -1409,7 +1445,7 @@ mod tests {
         let cursors = std::collections::HashMap::new();
         let state = serde_json::json!({"marker": 1});
         store
-            .replace_agent("dsh", &recs[..1], &cursors, &state)
+            .replace_agent("dsh", &recs[..1], &cursors, &state, None)
             .unwrap();
         assert_eq!(store.totals_for_date(&date).unwrap().input_tokens, 10);
         assert_eq!(store.get_kv("state:dsh").unwrap(), "{\"marker\":1}");
@@ -1426,7 +1462,7 @@ mod tests {
         let mut backfilled = record();
         backfilled.bucket_date = Some("2026-08-31".into());
         backfilled.input_tokens = 100;
-        store.apply_records(&[backfilled]).unwrap();
+        apply(&store, &[backfilled]);
         assert_eq!(store.totals_for_date("2026-08-31").unwrap().input_tokens, 100);
 
         // 台账报到当天绝对总量 30 → 结果必须是 30,不是 130
@@ -1434,7 +1470,7 @@ mod tests {
         absolute.bucket_date = Some("2026-08-31".into());
         absolute.input_tokens = 30;
         absolute.absolute_daily = true;
-        store.apply_records(&[absolute]).unwrap();
+        apply(&store, &[absolute]);
         assert_eq!(
             store.totals_for_date("2026-08-31").unwrap().input_tokens,
             30,
@@ -1445,7 +1481,7 @@ mod tests {
         let mut increment = record();
         increment.bucket_date = Some("2026-08-31".into());
         increment.input_tokens = 5;
-        store.apply_records(&[increment]).unwrap();
+        apply(&store, &[increment]);
         assert_eq!(store.totals_for_date("2026-08-31").unwrap().input_tokens, 35);
         let _ = std::fs::remove_file(path);
     }
@@ -1461,7 +1497,7 @@ mod tests {
         let mut old = record();
         old.bucket_date = Some("2026-08-14".into());
         old.bucket_hour = Some(5);
-        store.apply_records(&[old]).unwrap();
+        apply(&store, &[old]);
         let before = store.totals_for_date("2026-08-14").unwrap();
         assert_eq!(before.input_tokens, 10);
 
@@ -1472,7 +1508,7 @@ mod tests {
         fresh.input_tokens = 3;
         let cursors = std::collections::HashMap::new();
         store
-            .replace_agent("dsh", std::slice::from_ref(&fresh), &cursors, &serde_json::Value::Null)
+            .replace_agent("dsh", std::slice::from_ref(&fresh), &cursors, &serde_json::Value::Null, None)
             .unwrap();
 
         assert_eq!(
@@ -1483,7 +1519,7 @@ mod tests {
         assert_eq!(store.totals_for_date("2026-09-20").unwrap().input_tokens, 3);
         // 覆盖到的日期仍然只写本次结果(不累加)
         store
-            .replace_agent("dsh", std::slice::from_ref(&fresh), &cursors, &serde_json::Value::Null)
+            .replace_agent("dsh", std::slice::from_ref(&fresh), &cursors, &serde_json::Value::Null, None)
             .unwrap();
         assert_eq!(store.totals_for_date("2026-09-20").unwrap().input_tokens, 3);
         let _ = std::fs::remove_file(path);
@@ -1496,7 +1532,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let mut old = record();
         old.bucket_date = Some("2026-08-14".into());
-        store.apply_records(&[old]).unwrap();
+        apply(&store, &[old]);
 
         let mut session_only = record();
         session_only.bucket_date = Some("2026-08-14".into());
@@ -1504,7 +1540,7 @@ mod tests {
         session_only.skip_hourly = true;
         let cursors = std::collections::HashMap::new();
         store
-            .replace_agent("dsh", &[session_only], &cursors, &serde_json::Value::Null)
+            .replace_agent("dsh", &[session_only], &cursors, &serde_json::Value::Null, None)
             .unwrap();
         assert_eq!(
             store.totals_for_date("2026-08-14").unwrap().input_tokens,
@@ -1521,7 +1557,7 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let mut old = record();
         old.bucket_date = Some("2026-08-15".into());
-        store.apply_records(&[old]).unwrap();
+        apply(&store, &[old]);
 
         let speed_only = UsageRecord {
             agent: "opencode".into(),
@@ -1536,12 +1572,12 @@ mod tests {
             skip_hourly: true,
             ..Default::default()
         };
-        store.apply_records(std::slice::from_ref(&speed_only)).unwrap();
+        apply(&store, std::slice::from_ref(&speed_only));
         assert_eq!(store.totals_for_date("2026-08-15").unwrap().input_tokens, 10);
 
         let cursors = std::collections::HashMap::new();
         store
-            .replace_agent("opencode", &[speed_only], &cursors, &serde_json::Value::Null)
+            .replace_agent("opencode", &[speed_only], &cursors, &serde_json::Value::Null, None)
             .unwrap();
         assert_eq!(
             store.totals_for_date("2026-08-15").unwrap().input_tokens,
@@ -1569,14 +1605,14 @@ mod tests {
         hourly_only.skip_daily = true;
         hourly_only.bucket_date = Some("2026-09-18".into());
         hourly_only.bucket_hour = Some(3);
-        store.apply_records(&[hourly_only]).unwrap();
+        apply(&store, &[hourly_only]);
         assert_eq!(store.totals_for_date("2026-09-18").unwrap().input_tokens, 0);
 
         // 09-19:按天/按小时都有 —— 台账写过的历史,校正绝不能碰
         let mut both = record();
         both.bucket_date = Some("2026-09-19".into());
         both.bucket_hour = Some(1);
-        store.apply_records(&[both]).unwrap();
+        apply(&store, &[both]);
         let before = store.totals_for_date("2026-09-19").unwrap();
 
         let skip = std::collections::HashSet::new();
@@ -1618,7 +1654,7 @@ mod tests {
         b.bucket_hour = Some(10);
         b.input_tokens = 10;
         b.skip_daily = true;
-        store.apply_records(&[a, b]).unwrap();
+        apply(&store, &[a, b]);
 
         // 按天表:只有一个模型的一小段(增量窗口里漏写的那部分)
         let mut partial = record();
@@ -1626,7 +1662,7 @@ mod tests {
         partial.bucket_date = Some("2026-09-21".into());
         partial.skip_hourly = true;
         partial.input_tokens = 3;
-        store.apply_records(&[partial]).unwrap();
+        apply(&store, &[partial]);
         assert_eq!(store.totals_for_date("2026-09-21").unwrap().input_tokens, 3);
 
         let skip = std::collections::HashSet::new();
@@ -1651,7 +1687,7 @@ mod tests {
         hourly.skip_daily = true;
         hourly.bucket_date = Some("2026-09-18".into());
         hourly.bucket_hour = Some(3);
-        store.apply_records(&[hourly]).unwrap();
+        apply(&store, &[hourly]);
 
         let skip: std::collections::HashSet<String> =
             ["2026-09-18|p:m".to_string()].into_iter().collect();
@@ -1681,7 +1717,7 @@ mod tests {
             },
         );
         store
-            .replace_agent("dsh", &[], &cursors, &serde_json::Value::Null)
+            .replace_agent("dsh", &[], &cursors, &serde_json::Value::Null, None)
             .unwrap();
         let loaded = store.load_cursors("dsh");
         assert_eq!(loaded.get("p").unwrap().offset, 42);
@@ -1689,7 +1725,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_records_can_split_daily_and_hourly_writes() {
+    fn scans_can_split_daily_and_hourly_writes() {
         let path = temp_db();
         let store = Store::open(&path).unwrap();
         let mut daily = record();
@@ -1698,7 +1734,7 @@ mod tests {
         hourly.skip_daily = true;
         hourly.bucket_date = Some("2026-08-31".into());
         hourly.bucket_hour = Some(9);
-        store.apply_records(&[daily, hourly]).unwrap();
+        apply(&store, &[daily, hourly]);
         assert_eq!(
             store
                 .totals_for_date(&crate::model::local_date(1_780_000_000_000))
@@ -1727,21 +1763,21 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.summary().unwrap().data_version, 0, "空库版本号应为 0");
 
-        store.apply_records(&[]).unwrap();
+        apply(&store, &[]);
         assert_eq!(
             store.summary().unwrap().data_version,
             0,
             "空批次不该推版本号,否则空闲时每 2 秒一次的扫描会让前端一直重拉"
         );
 
-        store.apply_records(&[record()]).unwrap();
+        apply(&store, &[record()]);
         let v1 = store.summary().unwrap().data_version;
         assert_eq!(v1, 1);
 
-        store.apply_records(&[]).unwrap();
+        apply(&store, &[]);
         assert_eq!(store.summary().unwrap().data_version, v1);
 
-        store.apply_records(&[record()]).unwrap();
+        apply(&store, &[record()]);
         assert_eq!(store.summary().unwrap().data_version, v1 + 1);
 
         // generated_at 是"数据最后变化时间"而不是查询时间:连续查询必须一致
@@ -1828,7 +1864,7 @@ mod tests {
         off_hour.bucket_hour = Some(20); // 平价
         off_hour.skip_daily = true;
         off_hour.input_tokens = 10;
-        store.apply_records(&[peak_hour, off_hour]).unwrap();
+        apply(&store, &[peak_hour, off_hour]);
 
         let shares = store
             .peak_shares(Some("dsh"), "2026-09-21", "2026-09-21")
@@ -1842,11 +1878,87 @@ mod tests {
         weekend.bucket_hour = Some(10);
         weekend.skip_daily = true;
         weekend.input_tokens = 5;
-        store.apply_records(&[weekend]).unwrap();
+        apply(&store, &[weekend]);
         let shares = store
             .peak_shares(Some("dsh"), "2026-09-19", "2026-09-19")
             .unwrap();
         assert_eq!(shares.get("2026-09-19", "m", "p").input, 0.0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 输出全在平价时段、缓存读全在高峰:输出不能被缓存读的量带成高峰价
+    #[test]
+    fn peak_shares_weight_each_token_kind_separately() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        let at = |hour: i64, output: u64, cache_read: u64| {
+            let mut r = record();
+            r.bucket_date = Some("2026-09-19".into()); // 周六,全天平价
+            r.bucket_hour = Some(hour);
+            r.input_tokens = 0;
+            r.output_tokens = output;
+            r.cache_read_tokens = cache_read;
+            r
+        };
+        let mut on = at(12, 0, 1_000);
+        on.bucket_date = Some("2026-09-21".into()); // 周一
+        // 高峰按北京时间算,库里存本地小时:挑一个在本机时区里确实是高峰的
+        on.bucket_hour = (0..24).find(|h| crate::peak::is_peak_hour("2026-09-21", *h));
+        apply(&store, &[on, at(12, 100, 0)]);
+
+        let got = store
+            .peak_shares(None, "2026-09-01", "2026-09-30")
+            .unwrap()
+            .model_share("m");
+        assert_eq!((got.output, got.cache_read), (0.0, 1.0), "got {got:?}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 模型占比要能加回总额:第 13 名以后不能被丢掉
+    #[test]
+    fn range_summary_returns_every_model() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        let records: Vec<_> = (0..20)
+            .map(|i| {
+                let mut r = record();
+                r.model = Some(format!("m{i}"));
+                r
+            })
+            .collect();
+        apply(&store, &records);
+        let (none, cur) = (HashMap::new(), HashMap::new());
+        let basis = CostBasis::new(&none, 7.0, &cur);
+        let s = store
+            .range_summary(None, "2000-01-01", "2100-01-01", &basis, None, None)
+            .unwrap();
+        assert_eq!(s.by_model.len(), 20);
+        assert_eq!(
+            s.by_model.iter().map(|m| m.totals.total_tokens).sum::<u64>(),
+            s.totals.total_tokens
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 搬走的文件留下的旧游标要从库里删掉,否则重启后又被读回来
+    #[test]
+    fn apply_scan_deletes_cursors_that_went_away() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        store
+            .apply_scan("codex", &[], &[("old".into(), FileCursor::default())], &[], None)
+            .unwrap();
+        store
+            .apply_scan(
+                "codex",
+                &[],
+                &[("new".into(), FileCursor::default())],
+                &["old".into()],
+                None,
+            )
+            .unwrap();
+        let keys: Vec<_> = store.load_cursors("codex").into_keys().collect();
+        assert_eq!(keys, ["new"]);
         let _ = std::fs::remove_file(path);
     }
 
@@ -1870,7 +1982,7 @@ mod tests {
         let mut bare = record();
         bare.model = Some("bare".into());
         bare.output_tokens = 9_000;
-        store.apply_records(&[fast, slow, bare]).unwrap();
+        apply(&store, &[fast, slow, bare]);
 
         let pricing: HashMap<String, PriceEntry> = HashMap::new();
         let currency: HashMap<String, String> = HashMap::new();
@@ -1903,7 +2015,7 @@ mod tests {
         again.gen_ms = 5_000;
         again.gen_samples = 1;
         store
-            .replace_agent("dsh", &[again], &HashMap::new(), &serde_json::Value::Null)
+            .replace_agent("dsh", &[again], &HashMap::new(), &serde_json::Value::Null, None)
             .unwrap();
         let rebuilt = store
             .range_summary(None, "2000-01-01", "2100-01-01", &basis, None, None)
@@ -1924,7 +2036,7 @@ mod tests {
         rec.session_id = Some("s1".into());
         rec.input_tokens = 1_000_000;
         rec.cost = 1.0; // 自带成本 1(单位由 Agent 币种决定)
-        store.apply_records(&[rec]).unwrap();
+        apply(&store, &[rec]);
 
         let none = HashMap::new();
         let cny = HashMap::from([("dsh".to_string(), "CNY".to_string())]);
@@ -1993,7 +2105,7 @@ mod tests {
         unknown.model = None;
         unknown.bucket_date = Some("2026-10-01".into());
         unknown.input_tokens = 4;
-        store.apply_records(&[alpha, beta, unknown]).unwrap();
+        apply(&store, &[alpha, beta, unknown]);
 
         let named = store
             .daily(None, "2026-10-01", "2026-10-01", "day", Some("alpha"), false)
@@ -2039,7 +2151,7 @@ mod tests {
         let mut other = day1.clone();
         other.model = Some("beta".into());
         other.input_tokens = 100;
-        store.apply_records(&[day1, day2, morning, other]).unwrap();
+        apply(&store, &[day1, day2, morning, other]);
 
         let hours = store
             .hour_profile(None, "2026-10-01", "2026-10-02", Some("alpha"), None)

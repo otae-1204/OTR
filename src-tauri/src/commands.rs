@@ -202,10 +202,7 @@ pub fn get_sessions(
     let currencies = native_cost_currencies(&state, &settings);
     let basis = CostBasis::new(&settings.pricing, settings.exchange_rate, &currencies);
     // 明细表与会话同区间取峰谷占比,保证两张表成本口径一致
-    let (from_s, to_s) = (
-        from.unwrap_or_else(|| date_str(chrono::Duration::days(29))),
-        to.unwrap_or_else(today_str),
-    );
+    let (from_s, to_s) = session_peak_range(from, to);
     let peaks = state
         .store
         .peak_shares(agent.as_deref(), &from_s, &to_s)
@@ -225,6 +222,15 @@ pub fn get_sessions(
         .map_err(err_str)?;
     attach_cursor_names(&mut rows);
     Ok(rows)
+}
+
+/// 会话明细取峰谷占比的日期区间。没传日期 = 「全部时间」,会话本身不按日期过滤,
+/// 占比也得看全部历史;以前这里退回近 30 天,更早的会话就按平价算、和大卡对不上。
+fn session_peak_range(from: Option<String>, to: Option<String>) -> (String, String) {
+    (
+        from.unwrap_or_else(|| "0000-01-01".into()),
+        to.unwrap_or_else(|| "9999-12-31".into()),
+    )
 }
 
 /// Cursor 明细行的 title 原先是模型名。能对上本机 composer 时换成会话的 `name`。
@@ -304,27 +310,14 @@ pub async fn refresh_limits(
     app: AppHandle,
     account: Option<String>,
 ) -> std::result::Result<Vec<limits::ProviderLimits>, String> {
-    let state = app.state::<AppState>();
-    let settings = crate::lock(&state.settings).clone();
-    let plans = limits::resolve_accounts(&settings);
-    let plans: Vec<_> = match account.as_deref() {
-        None => plans,
-        Some(id) => plans.into_iter().filter(|p| p.account.id == id).collect(),
-    };
-
-    // 网络 I/O 放阻塞线程池:UI 线程和 tokio worker 都不该被它占住
-    let fresh = tauri::async_runtime::spawn_blocking(move || {
-        plans.iter().map(limits::fetch_account).collect::<Vec<_>>()
+    // 网络 I/O(以及等后台那一轮结束)放阻塞线程池:UI 线程和 tokio worker 都不该被它占住
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        limits::refresh(&state, account.as_deref());
+        state.limits.snapshot()
     })
     .await
-    .map_err(|e| format!("额度刷新任务失败: {e}"))?;
-
-    if account.is_none() {
-        state.limits.replace(fresh);
-    } else {
-        state.limits.merge(fresh);
-    }
-    Ok(state.limits.snapshot())
+    .map_err(|e| format!("额度刷新任务失败: {e}"))
 }
 
 /// 设置里的账号清单(含内置那条)+ 该 Provider 是否启用
@@ -545,8 +538,9 @@ pub fn save_settings(app: AppHandle, mut settings: Settings) -> std::result::Res
     {
         let mut guard = crate::lock(&state.settings);
         settings.keep_limit_config_from(&guard);
+        // 先落盘再改内存:反过来的话写盘失败时界面看着已生效,重启就变回去了
+        settings.save(&state.settings_path).map_err(err_str)?;
         *guard = settings;
-        guard.save(&state.settings_path).map_err(err_str)?;
     }
     // 新启用的 Agent 立即补一次扫描,并按新配置重挂文件监听
     let handle = app.clone();
@@ -746,4 +740,18 @@ pub fn agent_icon_data(app: AppHandle) -> std::collections::HashMap<String, Stri
         out.insert(id.clone(), format!("data:{};base64,{encoded}", icon_mime(&ext)));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 「全部时间」不传日期:峰谷占比必须覆盖全部历史,不能退回近 30 天
+    #[test]
+    fn all_time_sessions_read_peak_shares_from_the_whole_history() {
+        let (from, to) = session_peak_range(None, None);
+        assert!(from.as_str() < "2000-01-01" && to.as_str() > "2100-01-01");
+        let picked = session_peak_range(Some("2026-09-01".into()), Some("2026-09-30".into()));
+        assert_eq!(picked, ("2026-09-01".into(), "2026-09-30".into()));
+    }
 }

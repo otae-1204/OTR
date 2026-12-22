@@ -148,25 +148,38 @@ pub fn auth_path() -> std::path::PathBuf {
 }
 
 /// 只读取 access_token 与 account_id,**不写回**
-pub fn read_auth() -> Option<(String, Option<String>)> {
+pub fn read_auth() -> Result<Option<Auth>, String> {
     read_auth_from(&auth_path())
 }
 
+/// (access_token, account_id)
+type Auth = (String, Option<String>);
+
 /// 多账号:从指定的 CODEX_HOME 目录读
-pub fn read_auth_from(path: &std::path::Path) -> Option<(String, Option<String>)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    let tokens = v.get("tokens")?;
-    let access = tokens
+///
+/// `Ok(None)` = 确实没登录;`Err` = 文件在但读不出(codex 续期时会改写它,可能正写到一半)。
+pub fn read_auth_from(path: &std::path::Path) -> Result<Option<Auth>, String> {
+    const UNREADABLE: &str = "Codex 登录态文件暂时无法读取";
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{UNREADABLE}: {e}")),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{UNREADABLE}: {e}"))?;
+    let tokens = v.get("tokens").unwrap_or(&Value::Null);
+    let Some(access) = tokens
         .get("access_token")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())?
-        .to_string();
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
     let account = tokens
         .get("account_id")
         .and_then(Value::as_str)
         .map(str::to_string);
-    Some((access, account))
+    Ok(Some((access, account)))
 }
 
 pub fn fetch() -> ProviderLimits {
@@ -178,7 +191,16 @@ pub fn fetch_from_home(home: &std::path::Path) -> ProviderLimits {
     fetch_with_auth(read_auth_from(&home.join("auth.json")))
 }
 
-fn fetch_with_auth(auth: Option<(String, Option<String>)>) -> ProviderLimits {
+fn fetch_with_auth(auth: Result<Option<Auth>, String>) -> ProviderLimits {
+    let auth = match auth {
+        Ok(auth) => auth,
+        Err(e) => {
+            let mut out = ProviderLimits::new("codex", "Codex CLI", "codex");
+            out.configured = true;
+            out.error = Some(e);
+            return out;
+        }
+    };
     let Some((token, account_id)) = auth else {
         return ProviderLimits::unconfigured(
             "codex",
@@ -312,7 +334,7 @@ mod tests {
     fn missing_auth_file_is_not_an_error() {
         // 用一个必然不存在的 CODEX_HOME,确认读不到就是 None,不会 panic
         std::env::set_var("CODEX_HOME", "C:/__otr_nonexistent_codex_home__");
-        assert!(read_auth().is_none());
+        assert!(read_auth().unwrap().is_none());
         assert!(auth_path().ends_with("auth.json"));
         std::env::remove_var("CODEX_HOME");
     }
@@ -345,5 +367,20 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "无登录态竟然花了 {elapsed:?} —— 说明它去发网络请求了"
         );
+    }
+
+    /// 登出(文件没了 / 没有令牌)才算没登录;文件正写到一半不算,旧额度要留着
+    #[test]
+    fn half_written_auth_is_not_treated_as_signed_out() {
+        let dir = std::env::temp_dir().join(format!("otr-codex-auth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(fetch_from_home(&dir).credential_missing);
+        let path = dir.join("auth.json");
+        std::fs::write(&path, r#"{"tokens":null}"#).unwrap();
+        assert!(fetch_from_home(&dir).credential_missing);
+        std::fs::write(&path, r#"{"tokens":{"access_to"#).unwrap();
+        let got = fetch_from_home(&dir);
+        assert!(!got.credential_missing && got.error.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

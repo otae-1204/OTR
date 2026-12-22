@@ -8,7 +8,7 @@ import {
 } from "../api/bindings";
 import { useTheme } from "../theme/ThemeProvider";
 import { useConfirm } from "./ConfirmDialog";
-import { CoinsIcon, DatabaseIcon, GaugeIcon, SunIcon } from "./icons";
+import { CoinsIcon, DatabaseIcon, GaugeIcon, SunIcon, XIcon } from "./icons";
 import { AgentsSection } from "./settings/AgentsSection";
 import { AppearanceSection } from "./settings/AppearanceSection";
 import { LimitSources } from "./settings/LimitSources";
@@ -48,6 +48,7 @@ export function Settings({
 }: SettingsProps) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [models, setModels] = useState<string[]>([]);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
   const [tab, setTab] = useState<SettingsTab>(readInitialTab);
   const themeCtx = useTheme();
   const { confirm, dialog } = useConfirm();
@@ -98,14 +99,31 @@ export function Settings({
     };
   }, [resetSeq]);
 
-  const persist = async (next: AppSettings) => {
+  /**
+   * 所有设置都从这里保存,返回是否成功。失败时开关、选项这类一点就存的改动退回原值:
+   * 后端没有接受,继续显示新值会让人以为已经生效。单价和汇率是先改本页、失焦才保存的,
+   * 失败时留着输入的内容,方便重试。
+   */
+  const save = async (next: AppSettings): Promise<boolean> => {
+    const before = settings;
     setSettings(next);
     try {
       await api.saveSettings(next);
+      setSaveErr(null);
+      return true;
     } catch (err) {
       console.error("[Settings] saveSettings 失败", err);
+      setSaveErr(String(err));
+      setSettings((cur) => (cur === next ? before : cur));
+      return false;
     }
-    onDataChanged();
+  };
+
+  /** 保存后还要重新拉统计数据的改动用这个 */
+  const persist = async (next: AppSettings): Promise<boolean> => {
+    const ok = await save(next);
+    if (ok) onDataChanged();
+    return ok;
   };
 
   const selectTab = (next: SettingsTab) => {
@@ -208,7 +226,7 @@ export function Settings({
           <div className={tab === "general" ? "space-y-4 animate-fade-in" : "hidden"}>
             <AppearanceSection
               settings={settings}
-              setSettings={setSettings}
+              save={save}
               persist={persist}
               onDataChanged={onDataChanged}
               appVersion={appVersion}
@@ -231,6 +249,7 @@ export function Settings({
               settings={settings}
               models={models}
               setSettings={setSettings}
+              save={save}
               persist={persist}
               confirm={confirm}
             />
@@ -253,6 +272,25 @@ export function Settings({
           </div>
         </div>
       </div>
+
+      {/* 固定在窗口底部:在长列表下方保存失败时也要看得到 */}
+      {saveErr ? (
+        <div
+          role="alert"
+          data-theme-part="card"
+          className="fixed bottom-4 left-1/2 z-40 flex max-w-[90vw] -translate-x-1/2 items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 text-xs text-danger-text shadow-lg"
+        >
+          <span className="min-w-0 break-words">设置没有保存成功:{saveErr}</span>
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={() => setSaveErr(null)}
+            className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <XIcon className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ) : null}
 
       {dialog}
     </div>

@@ -20,6 +20,7 @@ fn scan_real_data_smoke() {
         let mut ctx = ScanCtx {
             full: true,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };
@@ -71,6 +72,7 @@ fn dsh_rescan_hits_file_cache() {
         let mut ctx = ScanCtx {
             full: true,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };
@@ -84,6 +86,7 @@ fn dsh_rescan_hits_file_cache() {
         let mut ctx = ScanCtx {
             full: false,
             force_full: false,
+            upto: None,
             cursors: &mut cursors,
             state: &mut state,
         };
@@ -138,6 +141,7 @@ fn scan_custom_agent_smoke() {
     let mut ctx = ScanCtx {
         full: true,
         force_full: false,
+        upto: None,
         cursors: &mut cursors,
         state: &mut state,
     };

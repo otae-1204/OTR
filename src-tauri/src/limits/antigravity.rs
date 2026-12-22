@@ -34,10 +34,6 @@ pub fn fetch() -> ProviderLimits {
 
 pub fn fetch_from_home(home: &Path) -> ProviderLimits {
     let hubs = live_hubs(&home.join("antigravity").join("daemon"));
-    if hubs.is_empty() {
-        return ProviderLimits::unconfigured("antigravity", "Antigravity", "antigravity", NOT_RUNNING);
-    }
-
     let mut saw_live = false;
     for hub in hubs {
         if !pid_alive(hub.pid) {

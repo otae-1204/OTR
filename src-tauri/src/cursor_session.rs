@@ -28,6 +28,8 @@ pub enum AccessToken {
     Ready(String),
     /// 有密文,但这台机器解不开
     Sealed,
+    /// 库在,但这次没读出来(Cursor 正在写、被锁住)。不能当成没登录
+    Unreadable,
 }
 
 pub fn read_access_token(user_dir: &Path) -> AccessToken {
@@ -39,7 +41,7 @@ pub fn read_access_token(user_dir: &Path) -> AccessToken {
         return AccessToken::Missing;
     }
     let Some(conn) = open_ro(&db) else {
-        return AccessToken::Missing;
+        return AccessToken::Unreadable;
     };
     let raw: String = match conn.query_row(
         "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'",
@@ -47,7 +49,8 @@ pub fn read_access_token(user_dir: &Path) -> AccessToken {
         |row| row.get(0),
     ) {
         Ok(v) => v,
-        Err(_) => return AccessToken::Missing,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return AccessToken::Missing,
+        Err(_) => return AccessToken::Unreadable,
     };
     unwrap_token(&raw, |blob| decrypt_blob(blob, user_dir))
 }
@@ -324,7 +327,7 @@ mod tests {
             return;
         }
         match read_access_token(&dir) {
-            AccessToken::Missing => {}
+            AccessToken::Missing | AccessToken::Unreadable => {}
             AccessToken::Ready(token) => {
                 assert!(
                     !token.starts_with(WRAPPER),

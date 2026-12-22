@@ -2,6 +2,7 @@ pub mod commands;
 pub mod cursor_session;
 pub mod error;
 pub mod limits;
+pub mod lost_history;
 pub mod model;
 pub mod paths;
 pub mod peak;
@@ -13,7 +14,7 @@ pub mod themes;
 pub mod tray;
 pub mod watcher;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -83,12 +84,30 @@ pub struct AppState {
     pub rescan: RescanGate,
     /// 额度页的内存缓存;后台线程按 refresh_secs 刷新
     pub limits: limits::LimitsCache,
+    /// 同一时刻只允许一轮额度查询:后台轮询与手动刷新若并行,
+    /// 会拿同一个刷新令牌各续期一次,后到的那次会因令牌已轮换而失败
+    pub limits_round: Mutex<()>,
 }
 
 #[derive(Default)]
 pub struct ScanMeta {
     pub cursors: HashMap<String, HashMap<String, FileCursor>>,
     pub states: HashMap<String, serde_json::Value>,
+    /// 按天表已按小时表校正过、且之后没有新变化的 Agent(见 scan_and_store)
+    pub reconciled: HashSet<String>,
+}
+
+/// 某个 Agent 在一次扫描之前的内存基线。扫描或落库失败时整份放回去。
+#[derive(Clone)]
+struct Baseline {
+    cursors: HashMap<String, FileCursor>,
+    state: serde_json::Value,
+}
+
+fn restore_baseline(scan_meta: &Mutex<ScanMeta>, id: &str, baseline: Baseline) {
+    let mut meta = lock(scan_meta);
+    meta.cursors.insert(id.to_string(), baseline.cursors);
+    meta.states.insert(id.to_string(), baseline.state);
 }
 
 /// 取锁并容忍中毒。
@@ -164,6 +183,7 @@ pub fn run() {
                 watcher: Mutex::new(None),
                 rescan: RescanGate::default(),
                 limits: limits::LimitsCache::default(),
+                limits_round: Mutex::new(()),
             });
             tray::setup(app.handle())?;
             if start_minimized {
@@ -242,11 +262,7 @@ fn limits_loop(app: AppHandle) {
         }
         first = false;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let state = app.state::<AppState>();
-            let settings = lock(&state.settings).clone();
-            let plans = limits::resolve_accounts(&settings);
-            let fresh: Vec<_> = plans.iter().map(limits::fetch_account).collect();
-            state.limits.merge(fresh);
+            limits::refresh(&app.state::<AppState>(), None);
         }));
         if let Err(payload) = result {
             eprintln!("[otr] 额度刷新 panic 已隔离: {}", panic_message(&*payload));
@@ -312,64 +328,18 @@ fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&str>) {
                 }
             }
         }
-        // 扫描一次;解析器若发现数据源被截断/重写,会要求升级为全量重建后重跑
-        let (mut result, force_full) =
-            scan_provider(&state.store, &state.scan_meta, p, provider_full);
-        let mut effective_full = provider_full;
-        if force_full && !effective_full {
-            eprintln!("[{}] 数据源被截断/重写,转为全量重建", p.id());
-            effective_full = true;
-            (result, _) = scan_provider(&state.store, &state.scan_meta, p, true);
-        }
+        let (result, effective_full) =
+            scan_and_store(&state.store, &state.scan_meta, p, provider_full);
         did_full_scan |= effective_full;
-
         match result {
-            Ok(records) => {
-                let (cursors, st) = {
-                    let meta = lock(&state.scan_meta);
-                    (
-                        meta.cursors.get(p.id()).cloned().unwrap_or_default(),
-                        meta.states
-                            .get(p.id())
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null),
-                    )
-                };
-                let applied = if effective_full {
-                    // 原子替换:清空该 Agent 旧行 + 写入新结果 + 新基线,同一事务
-                    state.store.replace_agent(p.id(), &records, &cursors, &st)
-                } else {
-                    state.store.apply_records(&records)
-                };
-                match applied {
-                    Ok(n) => changed = changed || n > 0,
-                    Err(e) => eprintln!("[{}] apply: {}", p.id(), e),
+            Ok(wrote) => {
+                changed |= wrote;
+                // 重建成功才记版本号:失败时留着旧值,下次启动会再重建一次
+                if provider_full {
+                    let _ = state.store.set_kv(&pv_key, &pv.to_string());
                 }
-                // replace_agent 已在同一事务内落盘游标与状态;增量路径这里补写
-                if !effective_full {
-                    for (path, cur) in &cursors {
-                        let _ = state.store.set_cursor(p.id(), path, cur);
-                    }
-                    if let Ok(s) = serde_json::to_string(&st) {
-                        let _ = state.store.set_kv(&format!("state:{}", p.id()), &s);
-                    }
-                }
-                // 修历史:某些桶曾因"按天交给台账"或台账读不出来的那个窗口而只写进了
-                // 按小时表(轴表有数据、当天卡片几乎为 0),而记录是增量语义、不会重放,
-                // 只能在库里按小时表校正回来。逐桶只增不减,幂等,可安全每次重跑。
-                if let Some(skip) = p.ledger_owned_buckets(&st) {
-                    match state.store.reconcile_daily_from_hourly(p.id(), &skip) {
-                        Ok(n) if n > 0 => {
-                            eprintln!("[{}] 按小时表校正按天表 {} 行", p.id(), n);
-                            changed = true;
-                        }
-                        Ok(_) => {}
-                        Err(e) => eprintln!("[{}] 校正按天表: {}", p.id(), e),
-                    }
-                }
-                let _ = state.store.set_kv(&pv_key, &pv.to_string());
             }
-            // 扫描失败:用量表一行没动,内存基线已在 scan_provider 内回滚
+            // 用量表一行没动,内存基线也已回滚,下次从原位置重来
             Err(e) => eprintln!("[{}] scan: {}", p.id(), e),
         }
     }
@@ -380,15 +350,182 @@ fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&str>) {
     }
 }
 
+/// 扫描一个 Provider 并落库。返回 (是否真写了用量, 实际是否走了全量重建)。
+///
+/// 内存基线与数据库始终同进退:扫描失败、落库失败都把基线退回扫描之前。
+/// 只退一边的话,游标在前 = 漏计,游标在后 = 下次重放、双计。
+fn scan_and_store(
+    store: &Store,
+    scan_meta: &Mutex<ScanMeta>,
+    p: &dyn AgentProvider,
+    provider_full: bool,
+) -> (crate::error::Result<bool>, bool) {
+    let id = p.id();
+    // 扫描一次;解析器若发现数据源被截断/重写,会要求升级为全量重建后重跑
+    let (mut result, force_full, baseline) = scan_provider(store, scan_meta, p, provider_full);
+    let mut full = provider_full;
+    if force_full && !full {
+        eprintln!("[{id}] 数据源被截断/重写,转为全量重建");
+        full = true;
+        // 作废的那次增量已经推进了基线。先退回去,重建失败时才能回到与库一致的位置
+        restore_baseline(scan_meta, id, baseline.clone());
+        (result, _, _) = scan_provider(store, scan_meta, p, true);
+    }
+    let records = match result {
+        Ok(records) => records,
+        Err(e) => return (Err(e), full),
+    };
+    let lost = if full {
+        match find_lost_history(store, scan_meta, p, &baseline) {
+            Ok(lost) => lost,
+            Err(e) => {
+                restore_baseline(scan_meta, id, baseline);
+                return (Err(e), full);
+            }
+        }
+    } else {
+        None
+    };
+
+    let applied = {
+        let meta = lock(scan_meta);
+        let no_cursors = HashMap::new();
+        let cursors = meta.cursors.get(id).unwrap_or(&no_cursors);
+        let state = meta.states.get(id).unwrap_or(&serde_json::Value::Null);
+        if full {
+            // 原子替换:清空该 Agent 旧行 + 写入新结果 + 新基线,同一事务
+            store
+                .replace_agent(id, &records, cursors, state, lost.as_ref())
+                .map(|n| (n > 0, true))
+        } else {
+            let dirty: Vec<(String, FileCursor)> = cursors
+                .iter()
+                .filter(|(path, cur)| baseline.cursors.get(*path) != Some(*cur))
+                .map(|(path, cur)| (path.clone(), cur.clone()))
+                .collect();
+            let removed: Vec<String> = baseline
+                .cursors
+                .keys()
+                .filter(|path| !cursors.contains_key(*path))
+                .cloned()
+                .collect();
+            let new_state = (*state != baseline.state).then_some(state);
+            let touched = !records.is_empty()
+                || !dirty.is_empty()
+                || !removed.is_empty()
+                || new_state.is_some();
+            store
+                .apply_scan(id, &records, &dirty, &removed, new_state)
+                .map(|n| (n > 0, touched))
+        }
+    };
+    let (mut wrote, touched) = match applied {
+        Ok(v) => v,
+        Err(e) => {
+            restore_baseline(scan_meta, id, baseline);
+            return (Err(e), full);
+        }
+    };
+
+    // 修历史:某些桶曾因"按天交给台账"或台账读不出来的那个窗口而只写进了
+    // 按小时表(轴表有数据、当天卡片几乎为 0),而记录是增量语义、不会重放,
+    // 只能在库里按小时表校正回来。逐桶只增不减,幂等,可安全每次重跑。
+    // 但它要把两张表整个聚合一遍,所以只在启动后第一次、数据变过、或上次没成功时跑。
+    let skip = {
+        let mut meta = lock(scan_meta);
+        if touched {
+            meta.reconciled.remove(id);
+        }
+        if meta.reconciled.contains(id) {
+            None
+        } else {
+            p.ledger_owned_buckets(meta.states.get(id).unwrap_or(&serde_json::Value::Null))
+        }
+    };
+    if let Some(skip) = skip {
+        match store.reconcile_daily_from_hourly(id, &skip) {
+            Ok(n) => {
+                if n > 0 {
+                    eprintln!("[{id}] 按小时表校正按天表 {n} 行");
+                    wrote = true;
+                }
+                lock(scan_meta).reconciled.insert(id.to_string());
+            }
+            Err(e) => eprintln!("[{id}] 校正按天表: {e}"),
+        }
+    }
+    (Ok(wrote), full)
+}
+
+/// 重建扫描之后:找出计过用量、但日志已经不在的那部分历史。
+/// 丢失日志的游标并回内存基线(随重建一起落盘),否则下一次重建就认不出它们了。
+fn find_lost_history(
+    store: &Store,
+    scan_meta: &Mutex<ScanMeta>,
+    p: &dyn AgentProvider,
+    baseline: &Baseline,
+) -> crate::error::Result<Option<lost_history::LostHistory>> {
+    let Some(format) = p.log_format() else {
+        return Ok(None);
+    };
+    let spans = store.session_spans(p.id())?;
+    let mut meta = lock(scan_meta);
+    let current = meta.cursors.entry(p.id().to_string()).or_default();
+    let Some(plan) = lost_history::plan(format, &baseline.cursors, current, &spans) else {
+        return Ok(None);
+    };
+    for path in plan.lost {
+        if let Some(cursor) = baseline.cursors.get(&path) {
+            current.insert(path, cursor.clone());
+        }
+    }
+    drop(meta);
+
+    let mut history = plan.history;
+    history.present = scan_isolated(
+        p,
+        &mut ScanCtx {
+            full: true,
+            force_full: false,
+            upto: Some(&plan.upto),
+            cursors: &mut HashMap::new(),
+            state: &mut serde_json::Value::Null,
+        },
+    )?;
+    history
+        .present
+        .retain(|r| lost_history::counted_before(r, &spans));
+    Ok(Some(history))
+}
+
+/// 单个 Provider 的 panic 不该带崩整轮扫描(别的 Agent 还等着扫)
+fn scan_isolated(
+    p: &dyn AgentProvider,
+    ctx: &mut ScanCtx,
+) -> crate::error::Result<Vec<crate::model::UsageRecord>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.scan(ctx))).unwrap_or_else(
+        |payload| {
+            Err(crate::error::AppError::Msg(format!(
+                "panic: {}",
+                panic_message(&*payload)
+            )))
+        },
+    )
+}
+
 /// 跑一次扫描:加载/重置基线 → 执行 → 失败回滚内存基线。
-/// 返回 (扫描结果, Provider 是否要求升级为全量重建)。
+/// 返回 (扫描结果, Provider 是否要求升级为全量重建, 扫描之前的基线)。
 /// 只依赖 Store 与 ScanMeta(不碰用量数据表),便于单测。
 fn scan_provider(
     store: &Store,
     scan_meta: &Mutex<ScanMeta>,
     p: &dyn AgentProvider,
     full: bool,
-) -> (crate::error::Result<Vec<crate::model::UsageRecord>>, bool) {
+) -> (
+    crate::error::Result<Vec<crate::model::UsageRecord>>,
+    bool,
+    Baseline,
+) {
     let id = p.id().to_string();
     let mut meta = lock(scan_meta);
     meta.cursors
@@ -401,17 +538,16 @@ fn scan_provider(
             .unwrap_or(serde_json::Value::Null)
     });
 
-    // full 时把基线清零;失败必须回滚,否则下次扫描拿空基线重放 → 双计
-    let saved = if full {
-        Some((
-            meta.cursors.get(&id).cloned().unwrap_or_default(),
-            meta.states
-                .get(&id)
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        ))
-    } else {
-        None
+    // 增量和全量都要存:两种扫描都可能半途失败,而 Provider 是边读边推进基线的。
+    // 全量失败不回滚 → 下次拿空基线重放 → 双计;增量失败不回滚 → 已读过的那几个
+    // 文件游标停在新位置、记录却丢了,或 state 被取走一半,下次漏计或双计。
+    let baseline = Baseline {
+        cursors: meta.cursors.get(&id).cloned().unwrap_or_default(),
+        state: meta
+            .states
+            .get(&id)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
     };
     if full {
         meta.cursors.insert(id.clone(), HashMap::new());
@@ -425,27 +561,19 @@ fn scan_provider(
     let mut ctx = ScanCtx {
         full,
         force_full: false,
+        upto: None,
         cursors,
         state: &mut st,
     };
-    // 单个 Provider 的 panic 不该带崩整轮扫描(别的 Agent 还等着扫)
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.scan(&mut ctx)))
-        .unwrap_or_else(|payload| {
-            Err(crate::error::AppError::Msg(format!(
-                "panic: {}",
-                panic_message(&*payload)
-            )))
-        });
+    let res = scan_isolated(p, &mut ctx);
     let force_full = ctx.force_full;
     m.states.insert(id.clone(), st);
 
     if res.is_err() {
-        if let Some((cursors, state)) = saved {
-            m.cursors.insert(id.clone(), cursors);
-            m.states.insert(id.clone(), state);
-        }
+        m.cursors.insert(id.clone(), baseline.cursors.clone());
+        m.states.insert(id.clone(), baseline.state.clone());
     }
-    (res, force_full)
+    (res, force_full, baseline)
 }
 
 #[cfg(test)]
@@ -507,7 +635,7 @@ mod tests {
         let store = Store::open(&dir.join("t.db")).unwrap();
         let meta = Mutex::new(ScanMeta::default());
 
-        let (res, force_full) = scan_provider(&store, &meta, &PanickingProvider, false);
+        let (res, force_full, _) = scan_provider(&store, &meta, &PanickingProvider, false);
         let err = res.expect_err("panic 必须转成 Err");
         assert!(
             err.to_string().contains("provider exploded"),
@@ -571,19 +699,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(&dir.join("t.db")).unwrap();
         store.set_kv("state:fake", "{\"v\":1}").unwrap();
+        let cursor = FileCursor {
+            offset: 7,
+            ..Default::default()
+        };
         store
-            .set_cursor(
-                "fake",
-                "p",
-                &FileCursor {
-                    offset: 7,
-                    ..Default::default()
-                },
-            )
+            .apply_scan("fake", &[], &[("p".into(), cursor)], &[], None)
             .unwrap();
 
         let meta = Mutex::new(ScanMeta::default());
-        let (res, force_full) = scan_provider(&store, &meta, &FailingProvider, true);
+        let (res, force_full, _) = scan_provider(&store, &meta, &FailingProvider, true);
         assert!(res.is_err());
         assert!(!force_full);
 
@@ -595,6 +720,145 @@ mod tests {
         );
         assert_eq!(m.states.get("fake").unwrap(), &serde_json::json!({"v": 1}));
         drop(m);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 每次扫描产出一条 100 token 的增量并推进游标;`fail` 时推进之后才报错
+    #[derive(Default)]
+    struct SteppingProvider {
+        fail: AtomicBool,
+        idle: AtomicBool,
+        ask_full: AtomicBool,
+    }
+
+    impl AgentProvider for SteppingProvider {
+        fn id(&self) -> &str {
+            "step"
+        }
+        fn display_name(&self) -> &str {
+            "Step"
+        }
+        fn detect(&self) -> bool {
+            true
+        }
+        fn watch_paths(&self) -> Vec<PathBuf> {
+            vec![]
+        }
+        fn scan(&self, ctx: &mut ScanCtx) -> crate::error::Result<Vec<crate::model::UsageRecord>> {
+            if self.idle.load(Ordering::Relaxed) {
+                return Ok(vec![]);
+            }
+            let taken = std::mem::take(ctx.state).as_u64().unwrap_or(0);
+            ctx.cursors.entry("log".into()).or_default().offset += 1;
+            if !ctx.full && self.ask_full.load(Ordering::Relaxed) {
+                ctx.force_full = true;
+                return Ok(vec![]);
+            }
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(crate::error::AppError::Msg("读到一半失败".into()));
+            }
+            *ctx.state = serde_json::json!(taken + 1);
+            Ok(vec![crate::model::UsageRecord {
+                agent: "step".into(),
+                model: Some("m".into()),
+                bucket_date: Some("2026-09-01".into()),
+                bucket_hour: Some(1),
+                input_tokens: 100,
+                calls: 1,
+                ..Default::default()
+            }])
+        }
+    }
+
+    fn temp_store(name: &str) -> (PathBuf, Store) {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("otr-{name}-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.db")).unwrap();
+        (dir, store)
+    }
+
+    fn stored(store: &Store) -> (u64, Option<u64>, Option<String>) {
+        (
+            store.agent_all().unwrap().get("step").map_or(0, |t| t.total_tokens),
+            store.load_cursors("step").get("log").map(|c| c.offset),
+            store.get_kv("state:step"),
+        )
+    }
+
+    /// 增量扫描推进了游标、取走了 state 之后才失败:两者都要退回去
+    #[test]
+    fn failed_incremental_scan_restores_baseline() {
+        let (dir, store) = temp_store("inc");
+        let meta = Mutex::new(ScanMeta::default());
+        let p = SteppingProvider::default();
+        scan_and_store(&store, &meta, &p, false).0.unwrap();
+
+        p.fail.store(true, Ordering::Relaxed);
+        assert!(scan_and_store(&store, &meta, &p, false).0.is_err());
+        // 先要求重建、重建又失败:也要回到最初的基线,而不是作废的那次增量之后
+        p.ask_full.store(true, Ordering::Relaxed);
+        let (res, full) = scan_and_store(&store, &meta, &p, false);
+        assert!(res.is_err() && full);
+        {
+            let m = lock(&meta);
+            assert_eq!(m.cursors["step"]["log"].offset, 1);
+            assert_eq!(m.states["step"], serde_json::json!(1));
+        }
+
+        p.fail.store(false, Ordering::Relaxed);
+        p.ask_full.store(false, Ordering::Relaxed);
+        scan_and_store(&store, &meta, &p, false).0.unwrap();
+        assert_eq!(stored(&store), (200, Some(2), Some("2".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 游标写不进去:用量也不能留下,内存基线一起退回;恢复后只补记一次
+    #[test]
+    fn failed_store_rolls_back_usage_cursor_and_memory_together() {
+        let (dir, store) = temp_store("tx");
+        let meta = Mutex::new(ScanMeta::default());
+        let p = SteppingProvider::default();
+        let side = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+        side.execute_batch(
+            "CREATE TRIGGER deny BEFORE INSERT ON file_cursors
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+        assert!(scan_and_store(&store, &meta, &p, false).0.is_err());
+        assert_eq!(stored(&store), (0, None, None));
+        assert!(lock(&meta).cursors["step"].is_empty());
+
+        side.execute_batch("DROP TRIGGER deny").unwrap();
+        scan_and_store(&store, &meta, &p, false).0.unwrap();
+        assert_eq!(stored(&store), (100, Some(1), Some("1".into())));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 没有新内容的扫描一次写盘都不该有
+    #[test]
+    fn idle_scan_writes_nothing() {
+        let (dir, store) = temp_store("idle");
+        let meta = Mutex::new(ScanMeta::default());
+        let p = SteppingProvider::default();
+        scan_and_store(&store, &meta, &p, false).0.unwrap();
+
+        // 别的连接提交过任何东西,data_version 都会变
+        let side = rusqlite::Connection::open(dir.join("t.db")).unwrap();
+        let version = || -> i64 {
+            side.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap()
+        };
+        let before = version();
+        p.idle.store(true, Ordering::Relaxed);
+        assert!(!scan_and_store(&store, &meta, &p, false).0.unwrap());
+        assert_eq!(version(), before);
+        p.idle.store(false, Ordering::Relaxed);
+        scan_and_store(&store, &meta, &p, false).0.unwrap();
+        assert_ne!(version(), before, "对照:有新内容时这个数会变");
+        drop(side);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -16,8 +16,13 @@ pub struct FileUpdate {
 
 /// 从 offset 起读取文件新增内容;只消费完整行(末尾不完整的行留给下一次),文件被截断时从头重读
 pub fn read_appended(path: &Path, offset: u64) -> Result<Option<FileUpdate>> {
+    read_range(path, offset, None)
+}
+
+/// 同上,但最多读到 `limit` 字节处,当文件只有这么长
+pub fn read_range(path: &Path, offset: u64, limit: Option<u64>) -> Result<Option<FileUpdate>> {
     let meta = fs::metadata(path)?;
-    let size = meta.len();
+    let size = meta.len().min(limit.unwrap_or(u64::MAX));
     let truncated = size < offset;
     let offset = if truncated { 0 } else { offset };
     if size <= offset {
@@ -26,7 +31,8 @@ pub fn read_appended(path: &Path, offset: u64) -> Result<Option<FileUpdate>> {
     let mut f = fs::File::open(path)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut buf = Vec::with_capacity((size - offset) as usize);
-    f.read_to_end(&mut buf)?;
+    f.take(limit.map_or(u64::MAX, |_| size - offset))
+        .read_to_end(&mut buf)?;
     let cut = match buf.iter().rposition(|&b| b == b'\n') {
         Some(i) => i + 1,
         None => return Ok(None),

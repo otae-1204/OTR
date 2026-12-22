@@ -1,10 +1,11 @@
 import { useMemo, useState } from "react";
+import type { PriceEntry, Settings as AppSettings } from "../../api/bindings";
 import {
-  api,
-  type PeakTier,
-  type PriceEntry,
-  type Settings as AppSettings,
-} from "../../api/bindings";
+  buildPeakTier,
+  inferPeakMultiplier,
+  withKeptPeak,
+  type BasePriceField,
+} from "../../lib/peakPrice";
 import { fetchUsdCnyRate } from "../../lib/remote";
 import type { ConfirmOptions } from "../ConfirmDialog";
 import { SelectMenu } from "../SelectMenu";
@@ -52,45 +53,11 @@ function writeCachedCandidates(map: Record<string, ModelsDevCandidate[]>) {
   }
 }
 
-type BasePriceField = "input" | "output" | "cacheRead" | "cacheWrite";
-
 function withoutKey<T>(map: Record<string, T>, key: string): Record<string, T> {
   if (!(key in map)) return map;
   const copy = { ...map };
   delete copy[key];
   return copy;
-}
-
-function roundPrice(n: number): number {
-  return Math.round(n * 1e9) / 1e9;
-}
-
-function buildPeakTier(
-  base: Pick<PriceEntry, BasePriceField>,
-  multiplier: number,
-): PeakTier {
-  return {
-    input: roundPrice(base.input * multiplier),
-    output: roundPrice(base.output * multiplier),
-    cacheRead: roundPrice(base.cacheRead * multiplier),
-    cacheWrite: roundPrice(base.cacheWrite * multiplier),
-  };
-}
-
-function inferPeakMultiplier(p: PriceEntry | undefined): number | null {
-  if (!p?.peak) return null;
-  const pairs: [number, number][] = [
-    [p.input, p.peak.input],
-    [p.output, p.peak.output],
-    [p.cacheRead, p.peak.cacheRead],
-    [p.cacheWrite, p.peak.cacheWrite],
-  ];
-  for (const [off, on] of pairs) {
-    if (off > 0 && Number.isFinite(on) && on > 0) {
-      return Math.round((on / off) * 1e4) / 1e4;
-    }
-  }
-  return null;
 }
 
 function familyProvider(model: string): string | null {
@@ -111,13 +78,15 @@ export function PricingSection({
   settings,
   models,
   setSettings,
+  save,
   persist,
   confirm,
 }: {
   settings: AppSettings | null;
   models: string[];
   setSettings: (next: AppSettings) => void;
-  persist: (next: AppSettings) => Promise<void>;
+  save: (next: AppSettings) => Promise<boolean>;
+  persist: (next: AppSettings) => Promise<boolean>;
   confirm: (options: ConfirmOptions) => Promise<boolean>;
 }) {
   const [fxState, setFxState] = useState<"idle" | "loading" | "ok" | "error">("idle");
@@ -188,7 +157,7 @@ export function PricingSection({
 
   const persistNow = () => {
     if (!settings) return;
-    void api.saveSettings(settings).catch(() => undefined);
+    void save(settings);
   };
 
   const clearPrice = (model: string) => {
@@ -200,8 +169,7 @@ export function PricingSection({
     const pricingSource = { ...settings.pricingSource };
     delete pricingSource[model];
     const next = { ...settings, pricing, pricingSource };
-    setSettings(next);
-    void api.saveSettings(next).catch(() => undefined);
+    void save(next);
   };
 
   const selectCandidate = (model: string, cand: ModelsDevCandidate) => {
@@ -210,7 +178,14 @@ export function PricingSection({
     setPendingMultipliers((prev) => withoutKey(prev, model));
     const next: AppSettings = {
       ...settings,
-      pricing: { ...settings.pricing, [model]: { ...cand.entry } },
+      pricing: {
+        ...settings.pricing,
+        [model]: withKeptPeak(
+          cand.entry,
+          settings.pricing[model],
+          pendingMultipliers[model],
+        ),
+      },
       pricingSource: {
         ...(settings.pricingSource ?? {}),
         [model]: `models.dev:${cand.provider}`,
@@ -222,8 +197,7 @@ export function PricingSection({
   const updateCurrency = (currency: string) => {
     if (!settings) return;
     const next = { ...settings, currency };
-    setSettings(next);
-    void api.saveSettings(next).catch(() => undefined);
+    void save(next);
   };
 
   const updateExchangeRate = (raw: string) => {
@@ -244,8 +218,11 @@ export function PricingSection({
       const res = await fetchUsdCnyRate();
       if (!res) throw new Error("unavailable");
       const next = { ...settings, exchangeRate: res.rate };
-      setSettings(next);
-      await api.saveSettings(next);
+      if (!(await save(next))) {
+        setFxState("error");
+        setFxMsg("汇率已取到,但没有保存成功");
+        return;
+      }
       setFxState("ok");
       setFxMsg(`已更新为 ¥${res.rate.toFixed(4)}/$(来源:${res.source})`);
     } catch {
@@ -382,11 +359,15 @@ export function PricingSection({
       let matchedCount = 0;
       for (const { model, found } of picked) {
         if (skip.has(model)) continue;
-        next[model] = found.entry;
+        next[model] = withKeptPeak(found.entry, next[model], pendingMultipliers[model]);
         nextSource[model] = `models.dev:${found.provider}`;
         matchedCount++;
       }
-      await persist({ ...settings, pricing: next, pricingSource: nextSource });
+      if (!(await persist({ ...settings, pricing: next, pricingSource: nextSource }))) {
+        setFetchState("error");
+        setFetchMsg("定价已取到,但没有保存成功");
+        return;
+      }
       const multiTotal = Object.values(nextCandidates).filter((l) => l.length >= 2).length;
       setFetchState("ok");
       setFetchMsg(

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::error::Result;
+use crate::lost_history::LogFormat;
 use crate::model::{iso_to_ms, plausible_gen_ms, UsageRecord};
 use crate::paths;
 use crate::providers::jsonl_util::{self, u64f, DEDUP_WINDOW};
@@ -17,7 +18,14 @@ const AGENT: &str = "claude-code";
 /// 解析语义版本;变更时启动会全量重建。
 /// v1: (message.id, requestId) 去重窗口跨扫描持久化 + 截断转全量重建。
 /// v2: 估算速度 = 上一条 user/tool_result 到这条 assistant 的耗时。流式重复行只延长这段耗时。
-pub const PARSER_VERSION: u64 = 2;
+/// v3: 计入 `<session>/subagents/` 下的子代理日志,归到父会话,并跨文件去重。
+pub const PARSER_VERSION: u64 = 3;
+
+/// 跨文件去重窗口落盘的上限(按消息时间保留最近的)。
+///
+/// 子代理日志开头常带一段父会话或兄弟子代理的历史副本,副本可能到下一次扫描才出现,
+/// 单文件的 64 条窗口挡不住。本机真实日志里副本与原消息最远隔了 1116 条,留到 2048。
+const RECENT_CAP: usize = 2048;
 
 impl AgentProvider for ClaudeCodeProvider {
     fn id(&self) -> &str {
@@ -40,17 +48,24 @@ impl AgentProvider for ClaudeCodeProvider {
         PARSER_VERSION
     }
 
+    fn log_format(&self) -> Option<LogFormat> {
+        Some(LogFormat::ClaudeCode)
+    }
+
     fn scan(&self, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
         scan_root(&paths::claude_projects(), AGENT, ctx)
     }
 }
 
-/// 扫描 "projects/<编码路径>/<session>.jsonl" 布局的目录(自定义 Agent 可复用)
+/// 扫描 "projects/<编码路径>/<session>.jsonl" 布局的目录(自定义 Agent 可复用)。
+/// 子代理的调用只写在 `<session>/subagents/**/*.jsonl` 里,主会话文件不含它们,要一并读。
 pub fn scan_root(root: &Path, agent: &str, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
     if !root.is_dir() {
         return Ok(vec![]);
     }
     let mut records = Vec::new();
+    // 真有新内容时才从 state 载入:扫描很频繁,绝大多数轮次一行新日志都没有
+    let mut recent: Option<HashMap<String, i64>> = None;
     for entry in fs::read_dir(root)? {
         let proj_dir = entry?.path();
         if !proj_dir.is_dir() {
@@ -61,30 +76,81 @@ pub fn scan_root(root: &Path, agent: &str, ctx: &mut ScanCtx) -> Result<Vec<Usag
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
+        // (日志文件, 归属会话)。主会话排在子代理前面:同一条消息两边都有时,
+        // 主会话里才有完整的上下文行,估算耗时更准。
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        let mut subagents: Vec<(PathBuf, String)> = Vec::new();
         for file in fs::read_dir(&proj_dir)? {
             let file = file?.path();
-            if file.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
+            if file.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let session = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                files.push((file.clone(), session.to_string()));
+            } else if file.is_dir() {
+                // 目录名就是父会话 id;工作流的子代理还会再嵌一层 workflows/<id>/
+                let session = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let mut found = Vec::new();
+                jsonl_util::collect_jsonl(&file.join("subagents"), 4, &mut found);
+                found.sort();
+                subagents.extend(found.into_iter().map(|f| (f, session.to_string())));
             }
-            if let Err(e) = scan_file(&file, &proj_name, agent, ctx, &mut records) {
+        }
+        files.append(&mut subagents);
+        for (file, session) in files {
+            if let Err(e) = scan_file(
+                &file,
+                &session,
+                &proj_name,
+                agent,
+                ctx,
+                &mut recent,
+                &mut records,
+            ) {
                 eprintln!("[{}] {}: {}", agent, file.display(), e);
             }
         }
     }
+    if let Some(recent) = recent {
+        save_recent(ctx.state, recent);
+    }
     Ok(records)
+}
+
+/// 各文件共用的"最近计入过的消息":去重键 → 消息时间
+fn load_recent(state: &Value) -> HashMap<String, i64> {
+    state
+        .get("recent")
+        .and_then(|v| serde_json::from_value::<Vec<(i64, String)>>(v.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(ts, key)| (key, ts))
+        .collect()
+}
+
+/// 按消息时间留最近的 RECENT_CAP 条。不能按读到的先后留:全量重建时读取顺序是文件顺序,
+/// 最后读到的可能是很久以前的会话。
+fn save_recent(state: &mut Value, recent: HashMap<String, i64>) {
+    let mut list: Vec<(i64, String)> = recent.into_iter().map(|(key, ts)| (ts, key)).collect();
+    list.sort();
+    let tail = list.split_off(list.len().saturating_sub(RECENT_CAP));
+    *state = serde_json::json!({ "recent": tail });
 }
 
 /// 流式写盘会对同一条 assistant 消息追加重复行,按 (message.id, requestId) 去重
 fn scan_file(
     path: &Path,
+    session: &str,
     project_dir: &str,
     agent: &str,
     ctx: &mut ScanCtx,
+    recent: &mut Option<HashMap<String, i64>>,
     out: &mut Vec<UsageRecord>,
 ) -> Result<()> {
     let key = path.to_string_lossy().to_string();
+    let Some(limit) = ctx.read_limit(&key) else {
+        return Ok(());
+    };
     let mut cursor = ctx.cursors.get(&key).cloned().unwrap_or_default();
-    let Some(update) = jsonl_util::read_appended(path, cursor.offset)? else {
+    let Some(update) = jsonl_util::read_range(path, cursor.offset, limit)? else {
         return Ok(());
     };
     if update.truncated {
@@ -92,10 +158,8 @@ fn scan_file(
         ctx.force_full = true;
         return Ok(());
     }
-    let session_id = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string());
+    let recent = recent.get_or_insert_with(|| load_recent(ctx.state));
+    let session_id = Some(session.to_string());
     let project = decode_project(project_dir);
     // 去重窗口跨扫描持久化:重复行常分落在两次扫描之间
     let mut order = jsonl_util::load_seen(&cursor);
@@ -154,6 +218,14 @@ fn scan_file(
             );
             continue;
         }
+        if !msg_id.is_empty() && recent.contains_key(&dedup_key) {
+            // 别的文件已经计过这条(子代理开头的历史副本)。记进本文件的窗口,
+            // 但不建 span:它的耗时也归那边,这里的重复行不能再延长一次。
+            seen.insert(dedup_key.clone());
+            order.push(dedup_key);
+            pending_start = None;
+            continue;
+        }
         let model = msg
             .get("model")
             .and_then(|x| x.as_str())
@@ -193,6 +265,7 @@ fn scan_file(
         if !msg_id.is_empty() {
             seen.insert(dedup_key.clone());
             order.push(dedup_key.clone());
+            recent.insert(dedup_key.clone(), ts);
             spans.insert(
                 dedup_key,
                 SpeedSpan {
@@ -406,6 +479,7 @@ mod tests {
         ScanCtx {
             full: false,
             force_full: false,
+            upto: None,
             cursors,
             state,
         }
@@ -614,5 +688,75 @@ mod tests {
         assert_eq!(second[0].est_ms, 2_500);
         assert_eq!(second[0].est_samples, 0);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn scan_once(
+        root: &Path,
+        cursors: &mut HashMap<String, FileCursor>,
+        state: &mut serde_json::Value,
+    ) -> Vec<UsageRecord> {
+        let mut c = ctx(cursors, state);
+        scan_root(root, AGENT, &mut c).unwrap()
+    }
+
+    /// 子代理(含工作流里再嵌一层的)计入父会话;开头复制来的父会话历史不重复计
+    #[test]
+    fn subagent_logs_count_toward_the_parent_session_once() {
+        let root = temp_root("subagents");
+        let proj = root.join("proj");
+        let nested = proj.join("s1/subagents/workflows/wf_1");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(proj.join("s1.jsonl"), format!("{}\n", line("m1", "r1", 10))).unwrap();
+        std::fs::write(
+            proj.join("s1/subagents/agent-a.jsonl"),
+            format!("{}\n{}\n", line("m1", "r1", 10), line("a1", "ra1", 200)),
+        )
+        .unwrap();
+        std::fs::write(nested.join("agent-b.jsonl"), format!("{}\n", line("b1", "rb1", 3000)))
+            .unwrap();
+
+        let (mut cursors, mut state) = (HashMap::new(), serde_json::Value::Null);
+        let recs = scan_once(&root, &mut cursors, &mut state);
+        assert_eq!(recs.iter().map(|r| r.input_tokens).sum::<u64>(), 3210);
+        assert!(recs.iter().all(|r| r.session_id.as_deref() == Some("s1")));
+        assert!(scan_once(&root, &mut cursors, &mut state).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 副本在后一次扫描才出现,且原消息早已滑出单文件的 64 条窗口
+    #[test]
+    fn late_subagent_copy_of_old_messages_is_not_recounted() {
+        let root = temp_root("latecopy");
+        let proj = root.join("proj");
+        let history: String = (0..DEDUP_WINDOW + 40)
+            .map(|i| format!("{}\n", line(&format!("m{i}"), &format!("r{i}"), 1)))
+            .collect();
+        std::fs::write(proj.join("s1.jsonl"), &history).unwrap();
+        let (mut cursors, mut state) = (HashMap::new(), serde_json::Value::Null);
+        assert_eq!(scan_once(&root, &mut cursors, &mut state).len(), DEDUP_WINDOW + 40);
+
+        let dir = proj.join("s1/subagents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent-a.jsonl"),
+            format!("{history}{}\n", line("a1", "ra1", 200)),
+        )
+        .unwrap();
+        let recs = scan_once(&root, &mut cursors, &mut state);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].input_tokens, 200);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// 落盘的窗口有上限,留下的是时间最近的,而不是最后读到的
+    #[test]
+    fn persisted_window_keeps_the_most_recent_messages() {
+        let recent = (0..RECENT_CAP as i64 + 5).map(|i| (format!("k{i}"), 10_000 - i)).collect();
+        let mut state = serde_json::Value::Null;
+        save_recent(&mut state, recent);
+        let back = load_recent(&state);
+        assert_eq!(back.len(), RECENT_CAP);
+        assert!(back.contains_key("k0"));
+        assert!(!back.contains_key(&format!("k{}", RECENT_CAP + 4)));
     }
 }

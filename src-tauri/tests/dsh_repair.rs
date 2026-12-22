@@ -124,11 +124,12 @@ fn reconcile_restores_days_the_daily_table_only_partially_recorded() {
     let mut ctx = ScanCtx {
         full: false,
         force_full: false,
+        upto: None,
         cursors: &mut cursors,
         state: &mut state,
     };
     let records = p.scan(&mut ctx).expect("scan 失败");
-    store.apply_records(&records).unwrap();
+    store.apply_scan("dsh", &records, &[], &[], None).unwrap();
 
     // 2) 校正:这些日期由按小时表重算补回
     let owned = p.ledger_owned_buckets(&state).expect("DSH 必须声明台账桶");
@@ -186,10 +187,10 @@ fn full_rebuild_does_not_destroy_history_thanks_to_reconcile() {
     // 全量重建:清空 dsh 所有行,只用当前日志重写(日志已不含上述日期)
     let mut cursors = HashMap::new();
     let mut state = serde_json::Value::Null;
-    let mut ctx = ScanCtx { full: true, force_full: false, cursors: &mut cursors, state: &mut state };
+    let mut ctx = ScanCtx { full: true, force_full: false, upto: None, cursors: &mut cursors, state: &mut state };
     let records = p.scan(&mut ctx).expect("scan 失败");
     store
-        .replace_agent("dsh", &records, &cursors, &state)
+        .replace_agent("dsh", &records, &cursors, &state, None)
         .unwrap();
 
     let lost: Vec<&str> = historical
