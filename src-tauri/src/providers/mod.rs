@@ -90,6 +90,12 @@ pub trait AgentProvider: Send + Sync {
         None
     }
 
+    /// 扫描要联网的 Provider。它们走单独的扫描线程和锁(见 lib.rs 的 `Lane`),
+    /// 请求慢或连不通时不耽误读本地日志的 Agent。
+    fn uses_network(&self) -> bool {
+        false
+    }
+
     /// 增量扫描;full 时外部已重置游标与状态,Provider 自然输出全量
     fn scan(&self, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>>;
 }

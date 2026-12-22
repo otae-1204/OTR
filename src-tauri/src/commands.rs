@@ -14,6 +14,19 @@ fn err_str<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+/// 查询类命令的公共外壳:放到阻塞线程池里跑。
+///
+/// 同步命令内联在窗口线程上执行,查询慢一点或者要等锁,整个窗口就跟着卡住
+/// (同 `refresh_limits` 的说明)。
+async fn blocking<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppState) -> std::result::Result<T, String> + Send + 'static,
+) -> std::result::Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<AppState>()))
+        .await
+        .map_err(|e| format!("查询任务失败: {e}"))?
+}
+
 /// Agent → 自带成本币种,由各 Provider 自己声明。
 /// 通用查询代码以前写死 `agent != "dsh"` 猜币种,现在只认这份声明。
 fn native_cost_currencies(
@@ -51,79 +64,83 @@ fn date_boundary_ms(date: &str, end_of_day: bool) -> Option<i64> {
 }
 
 #[tauri::command]
-pub fn list_agents(app: AppHandle) -> Vec<AgentStatus> {
-    let state = app.state::<AppState>();
-    let settings = crate::lock(&state.settings).clone();
-    // 以前这里多查一次 agent_today 填 todayTokens/todayCost,但前端从未渲染过它们
-    // (AgentCard 只读 displayName / totalTokens / 外部传入的 rangeTokens),已删。
-    let t_all = state.store.agent_all().unwrap_or_default();
-    let customs = providers::build_customs(&settings);
-    let all = state
-        .providers
-        .iter()
-        .map(|b| b.as_ref() as &dyn providers::AgentProvider)
-        .chain(
-            customs
-                .iter()
-                .map(|b| b.as_ref() as &dyn providers::AgentProvider),
-        );
-    all.map(|p| AgentStatus {
-        id: p.id().to_string(),
-        display_name: p.display_name().to_string(),
-        detected: p.detect(),
-        enabled: settings.is_enabled(p.id()),
-        total_tokens: t_all.get(p.id()).map(|t| t.total_tokens).unwrap_or(0),
-        // Provider 的健康问题写在它自己的 state 里,这里读出来带给 UI
-        notice: state
-            .store
-            .get_kv(&format!("state:{}", p.id()))
-            .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
-            .and_then(|v| p.health(&v)),
+pub async fn list_agents(app: AppHandle) -> std::result::Result<Vec<AgentStatus>, String> {
+    blocking(app, move |state| {
+        let settings = crate::lock(&state.settings).clone();
+        // 以前这里多查一次 agent_today 填 todayTokens/todayCost,但前端从未渲染过它们
+        // (AgentCard 只读 displayName / totalTokens / 外部传入的 rangeTokens),已删。
+        let t_all = state.store.agent_all().unwrap_or_default();
+        let customs = providers::build_customs(&settings);
+        let all = state
+            .providers
+            .iter()
+            .map(|b| b.as_ref() as &dyn providers::AgentProvider)
+            .chain(
+                customs
+                    .iter()
+                    .map(|b| b.as_ref() as &dyn providers::AgentProvider),
+            );
+        Ok(all
+            .map(|p| AgentStatus {
+                id: p.id().to_string(),
+                display_name: p.display_name().to_string(),
+                detected: p.detect(),
+                enabled: settings.is_enabled(p.id()),
+                total_tokens: t_all.get(p.id()).map(|t| t.total_tokens).unwrap_or(0),
+                // Provider 的健康问题写在它自己的 state 里,这里读出来带给 UI
+                notice: state
+                    .store
+                    .get_kv(&format!("state:{}", p.id()))
+                    .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+                    .and_then(|v| p.health(&v)),
+            })
+            .collect())
     })
-    .collect()
+    .await
 }
 
 #[tauri::command]
-pub fn get_summary(app: AppHandle) -> std::result::Result<UsageSummary, String> {
-    let state = app.state::<AppState>();
-    state.store.summary().map_err(err_str)
+pub async fn get_summary(app: AppHandle) -> std::result::Result<UsageSummary, String> {
+    blocking(app, |state| state.store.summary().map_err(err_str)).await
 }
 
 #[tauri::command]
-pub fn get_range_summary(
+pub async fn get_range_summary(
     app: AppHandle,
     agent: Option<String>,
     from: String,
     to: String,
 ) -> std::result::Result<RangeSummary, String> {
-    let state = app.state::<AppState>();
-    let settings = crate::lock(&state.settings).clone();
-    let currencies = native_cost_currencies(&state, &settings);
-    let basis = CostBasis::new(&settings.pricing, settings.exchange_rate, &currencies);
-    // 峰谷:按小时表算出各桶的高峰占比。只有填了 peak 档的模型会受影响。
-    let peaks = state
-        .store
-        .peak_shares(agent.as_deref(), &from, &to)
-        .unwrap_or_default();
-    let basis = basis.with_peaks(&peaks);
-    let mut s = state
-        .store
-        .range_summary(
-            agent.as_deref(),
-            &from,
-            &to,
-            &basis,
-            Some(&settings.enabled_agents),
-            Some(&peaks),
-        )
-        .map_err(err_str)?;
-    // cost 字段恒为 ¥;currency 只是"前端该按哪个币种展示"的提示
-    s.currency = settings.currency.clone();
-    Ok(s)
+    blocking(app, move |state| {
+        let settings = crate::lock(&state.settings).clone();
+        let currencies = native_cost_currencies(state, &settings);
+        let basis = CostBasis::new(&settings.pricing, settings.exchange_rate, &currencies);
+        // 峰谷:按小时表算出各桶的高峰占比。只有填了 peak 档的模型会受影响。
+        let peaks = state
+            .store
+            .peak_shares(agent.as_deref(), &from, &to, &settings.pricing)
+            .unwrap_or_default();
+        let basis = basis.with_peaks(&peaks);
+        let mut s = state
+            .store
+            .range_summary(
+                agent.as_deref(),
+                &from,
+                &to,
+                &basis,
+                Some(&settings.enabled_agents),
+                Some(&peaks),
+            )
+            .map_err(err_str)?;
+        // cost 字段恒为 ¥;currency 只是"前端该按哪个币种展示"的提示
+        s.currency = settings.currency.clone();
+        Ok(s)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_daily(
+pub async fn get_daily(
     app: AppHandle,
     agent: Option<String>,
     from: Option<String>,
@@ -132,96 +149,102 @@ pub fn get_daily(
     model: Option<String>,
     by_model: Option<bool>,
 ) -> std::result::Result<Vec<DailyUsage>, String> {
-    let state = app.state::<AppState>();
-    let from = from.unwrap_or_else(|| date_str(chrono::Duration::days(29)));
-    let to = to.unwrap_or_else(today_str);
-    let g = granularity.unwrap_or_else(|| "day".into());
-    let g = match g.as_str() {
-        "hour" | "month" => g,
-        _ => "day".into(),
-    };
-    let mut rows = state
-        .store
-        .daily(
-            agent.as_deref(),
-            &from,
-            &to,
-            &g,
-            model.as_deref(),
-            by_model.unwrap_or(false),
-        )
-        .map_err(err_str)?;
-    if agent.is_none() {
-        let enabled = crate::lock(&state.settings).enabled_agents.clone();
-        rows.retain(|r| enabled.iter().any(|id| id == &r.agent));
-    }
-    Ok(rows)
+    blocking(app, move |state| {
+        let from = from.unwrap_or_else(|| date_str(chrono::Duration::days(29)));
+        let to = to.unwrap_or_else(today_str);
+        let g = granularity.unwrap_or_else(|| "day".into());
+        let g = match g.as_str() {
+            "hour" | "month" => g,
+            _ => "day".into(),
+        };
+        let mut rows = state
+            .store
+            .daily(
+                agent.as_deref(),
+                &from,
+                &to,
+                &g,
+                model.as_deref(),
+                by_model.unwrap_or(false),
+            )
+            .map_err(err_str)?;
+        if agent.is_none() {
+            let enabled = crate::lock(&state.settings).enabled_agents.clone();
+            rows.retain(|r| enabled.iter().any(|id| id == &r.agent));
+        }
+        Ok(rows)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_hour_profile(
+pub async fn get_hour_profile(
     app: AppHandle,
     agent: Option<String>,
     from: Option<String>,
     to: Option<String>,
     model: Option<String>,
 ) -> std::result::Result<Vec<crate::model::HourProfile>, String> {
-    let state = app.state::<AppState>();
-    let from = from.unwrap_or_else(|| date_str(chrono::Duration::days(29)));
-    let to = to.unwrap_or_else(today_str);
-    let enabled = crate::lock(&state.settings).enabled_agents.clone();
-    let enabled_filter = if agent.is_none() {
-        Some(enabled.as_slice())
-    } else {
-        None
-    };
-    state
-        .store
-        .hour_profile(
-            agent.as_deref(),
-            &from,
-            &to,
-            model.as_deref(),
-            enabled_filter,
-        )
-        .map_err(err_str)
+    blocking(app, move |state| {
+        let from = from.unwrap_or_else(|| date_str(chrono::Duration::days(29)));
+        let to = to.unwrap_or_else(today_str);
+        let enabled = crate::lock(&state.settings).enabled_agents.clone();
+        let enabled_filter = if agent.is_none() {
+            Some(enabled.as_slice())
+        } else {
+            None
+        };
+        state
+            .store
+            .hour_profile(
+                agent.as_deref(),
+                &from,
+                &to,
+                model.as_deref(),
+                enabled_filter,
+            )
+            .map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_sessions(
+pub async fn get_sessions(
     app: AppHandle,
     agent: Option<String>,
     from: Option<String>,
     to: Option<String>,
     limit: Option<u32>,
 ) -> std::result::Result<Vec<SessionUsage>, String> {
-    let state = app.state::<AppState>();
-    let from_ms = from.as_deref().and_then(|d| date_boundary_ms(d, false));
-    let to_ms = to.as_deref().and_then(|d| date_boundary_ms(d, true));
-    let settings = crate::lock(&state.settings).clone();
-    let currencies = native_cost_currencies(&state, &settings);
-    let basis = CostBasis::new(&settings.pricing, settings.exchange_rate, &currencies);
-    // 明细表与会话同区间取峰谷占比,保证两张表成本口径一致
-    let (from_s, to_s) = session_peak_range(from, to);
-    let peaks = state
-        .store
-        .peak_shares(agent.as_deref(), &from_s, &to_s)
-        .unwrap_or_default();
-    let basis = basis.with_peaks(&peaks);
-    let mut rows = state
-        .store
-        .sessions(
-            agent.as_deref(),
-            from_ms,
-            to_ms,
-            limit.unwrap_or(100) as i64,
-            &basis,
-            Some(&settings.enabled_agents),
-            Some(&peaks),
-        )
-        .map_err(err_str)?;
-    attach_cursor_names(&mut rows);
-    Ok(rows)
+    blocking(app, move |state| {
+        let from_ms = from.as_deref().and_then(|d| date_boundary_ms(d, false));
+        let to_ms = to.as_deref().and_then(|d| date_boundary_ms(d, true));
+        let settings = crate::lock(&state.settings).clone();
+        let currencies = native_cost_currencies(state, &settings);
+        let basis = CostBasis::new(&settings.pricing, settings.exchange_rate, &currencies);
+        // 明细表与会话同区间取峰谷占比,保证两张表成本口径一致
+        let (from_s, to_s) = session_peak_range(from, to);
+        let peaks = state
+            .store
+            .peak_shares(agent.as_deref(), &from_s, &to_s, &settings.pricing)
+            .unwrap_or_default();
+        let basis = basis.with_peaks(&peaks);
+        let mut rows = state
+            .store
+            .sessions(
+                agent.as_deref(),
+                from_ms,
+                to_ms,
+                limit.unwrap_or(100) as i64,
+                &basis,
+                Some(&settings.enabled_agents),
+                Some(&peaks),
+            )
+            .map_err(err_str)?;
+        attach_cursor_names(&mut rows);
+        Ok(rows)
+    })
+    .await
 }
 
 /// 会话明细取峰谷占比的日期区间。没传日期 = 「全部时间」,会话本身不按日期过滤,
@@ -523,11 +546,8 @@ pub fn delete_limit_credential(name: String) -> std::result::Result<(), String> 
 
 /// 出现过的全部模型名(设置页定价表用)
 #[tauri::command]
-pub fn list_models(app: AppHandle) -> Vec<String> {
-    app.state::<AppState>()
-        .store
-        .list_models()
-        .unwrap_or_default()
+pub async fn list_models(app: AppHandle) -> std::result::Result<Vec<String>, String> {
+    blocking(app, |state| state.store.list_models().map_err(err_str)).await
 }
 
 #[tauri::command]
@@ -535,19 +555,25 @@ pub fn save_settings(app: AppHandle, mut settings: Settings) -> std::result::Res
     let state = app.state::<AppState>();
     // 前端总会带上 preferredMode;万一缺了(旧快照),按 theme 补齐,别存个空串
     settings.normalize_preferred_mode();
-    {
+    let agents_changed = {
         let mut guard = crate::lock(&state.settings);
         settings.keep_limit_config_from(&guard);
         // 先落盘再改内存:反过来的话写盘失败时界面看着已生效,重启就变回去了
         settings.save(&state.settings_path).map_err(err_str)?;
+        let changed = guard.agents_changed(&settings);
         *guard = settings;
+        changed
+    };
+    // 单价、币种、主题不影响用量数据,前端保存后会自己重新查询,不用陪跑一轮扫描
+    if !agents_changed {
+        return Ok(());
     }
     // 新启用的 Agent 立即补一次扫描,并按新配置重挂文件监听
     let handle = app.clone();
     std::thread::spawn(move || run_scan(&handle, false, None));
     let current = crate::lock(&state.settings).clone();
     if let Some(w) = crate::lock(&state.watcher).as_ref() {
-        w.rewatch(crate::watcher::current_watch_paths(&state, &current));
+        w.rewatch(crate::watcher::current_targets(&state, &current));
     }
     Ok(())
 }

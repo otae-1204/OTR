@@ -78,7 +78,11 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub settings: Mutex<Settings>,
     pub scan_meta: Mutex<ScanMeta>,
+    /// 两条扫描通道各一把锁(见 `Lane`)
     pub scan_lock: Mutex<()>,
+    pub network_scan_lock: Mutex<()>,
+    /// 联网通道的合并调度:上一轮还没回来时,新请求只登记、不排队
+    pub network_scan: RescanGate,
     pub watcher: Mutex<Option<watcher::WatcherHandle>>,
     /// rescan 去重:连点托盘不该排队一串全量扫描
     pub rescan: RescanGate,
@@ -180,6 +184,8 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 scan_meta: Mutex::new(ScanMeta::default()),
                 scan_lock: Mutex::new(()),
+                network_scan_lock: Mutex::new(()),
+                network_scan: RescanGate::default(),
                 watcher: Mutex::new(None),
                 rescan: RescanGate::default(),
                 limits: limits::LimitsCache::default(),
@@ -199,7 +205,7 @@ pub fn run() {
                 let state = app.state::<AppState>();
                 *lock(&state.watcher) = Some(handle.clone());
                 let settings = lock(&state.settings).clone();
-                handle.rewatch(watcher::current_watch_paths(&state, &settings));
+                handle.rewatch(watcher::current_targets(&state, &settings));
             }
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -272,18 +278,59 @@ fn limits_loop(app: AppHandle) {
 
 /// 串行执行扫描(需要重建时走 replace_agent 原子替换),成功后刷新托盘并通知前端。
 /// panic 一律在这里被隔离:调用方是 watcher / 后台线程,线程死掉就再也没有自动刷新了。
-pub fn run_scan(app: &AppHandle, full: bool, only: Option<&str>) {
+///
+/// `only`:只扫这些 Agent;None = 全部。要联网的 Agent 交给另一条线程,本函数不等它。
+pub fn run_scan(app: &AppHandle, full: bool, only: Option<&HashSet<String>>) {
+    if wants_network_scan(&app.state::<AppState>().providers, only) {
+        start_network_scan(app, full);
+    }
+    run_lane(app, full, only, Lane::Local);
+}
+
+/// 扫描分两条通道,各自串行、互不等待。
+///
+/// 联网的 Agent 一次请求最长 20 秒、最多翻几十页,和本地 Agent 串在一起时,
+/// 网络一慢,所有本地用量都跟着停更。
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    Local,
+    Network,
+}
+
+fn wants_network_scan(providers: &[Box<dyn AgentProvider>], only: Option<&HashSet<String>>) -> bool {
+    providers
+        .iter()
+        .any(|p| p.uses_network() && only.is_none_or(|ids| ids.contains(p.id())))
+}
+
+fn start_network_scan(app: &AppHandle, full: bool) {
+    if !app.state::<AppState>().network_scan.request(full) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        match app.state::<AppState>().network_scan.next() {
+            RescanStep::Run { full } => run_lane(&app, full, None, Lane::Network),
+            RescanStep::Stop => break,
+        }
+    });
+}
+
+fn run_lane(app: &AppHandle, full: bool, only: Option<&HashSet<String>>, lane: Lane) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_scan_inner(app, full, only)
+        run_scan_inner(app, full, only, lane)
     }));
     if let Err(payload) = result {
         eprintln!("[otr] 扫描 panic 已隔离: {}", panic_message(&*payload));
     }
 }
 
-fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&str>) {
+fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&HashSet<String>>, lane: Lane) {
     let state = app.state::<AppState>();
-    let _guard = lock(&state.scan_lock);
+    let _guard = lock(match lane {
+        Lane::Local => &state.scan_lock,
+        Lane::Network => &state.network_scan_lock,
+    });
     let settings = lock(&state.settings).clone();
     let customs = providers::build_customs(&settings);
     let all: Vec<&dyn AgentProvider> = state
@@ -297,10 +344,11 @@ fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&str>) {
     let mut snapshot_done = false;
 
     for p in all {
-        if let Some(want) = only {
-            if p.id() != want {
-                continue;
-            }
+        if p.uses_network() != (lane == Lane::Network) {
+            continue;
+        }
+        if only.is_some_and(|ids| !ids.contains(p.id())) {
+            continue;
         }
         if !settings.enabled_agents.iter().any(|a| a == p.id()) {
             continue;
@@ -319,8 +367,9 @@ fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&str>) {
             snapshot_done = true;
             if let Some(dir) = state.settings_path.parent() {
                 let dest = dir.join(format!(
+                    // 带毫秒:两条通道可能在同一秒各留一份,重名会写失败
                     "radar.db.bak-{}",
-                    chrono::Local::now().format("%Y%m%d%H%M%S")
+                    chrono::Local::now().format("%Y%m%d%H%M%S%3f")
                 ));
                 match state.store.snapshot(&dest) {
                     Ok(()) => eprintln!("[otr] 重建前快照: {}", dest.display()),
@@ -527,51 +576,49 @@ fn scan_provider(
     Baseline,
 ) {
     let id = p.id().to_string();
-    let mut meta = lock(scan_meta);
-    meta.cursors
-        .entry(id.clone())
-        .or_insert_with(|| store.load_cursors(&id));
-    meta.states.entry(id.clone()).or_insert_with(|| {
-        store
-            .get_kv(&format!("state:{id}"))
-            .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or(serde_json::Value::Null)
-    });
-
     // 增量和全量都要存:两种扫描都可能半途失败,而 Provider 是边读边推进基线的。
     // 全量失败不回滚 → 下次拿空基线重放 → 双计;增量失败不回滚 → 已读过的那几个
     // 文件游标停在新位置、记录却丢了,或 state 被取走一半,下次漏计或双计。
-    let baseline = Baseline {
-        cursors: meta.cursors.get(&id).cloned().unwrap_or_default(),
-        state: meta
+    let baseline = {
+        let mut meta = lock(scan_meta);
+        let cursors = meta
+            .cursors
+            .entry(id.clone())
+            .or_insert_with(|| store.load_cursors(&id))
+            .clone();
+        let state = meta
             .states
-            .get(&id)
-            .cloned()
-            .unwrap_or(serde_json::Value::Null),
+            .entry(id.clone())
+            .or_insert_with(|| {
+                store
+                    .get_kv(&format!("state:{id}"))
+                    .and_then(|value| serde_json::from_str(&value).ok())
+                    .unwrap_or(serde_json::Value::Null)
+            })
+            .clone();
+        Baseline { cursors, state }
     };
-    if full {
-        meta.cursors.insert(id.clone(), HashMap::new());
-        meta.states.insert(id.clone(), serde_json::Value::Null);
-    }
 
-    // 通过 &mut 引用做字段级拆分借用(直接在 MutexGuard 上连续借用两个字段会 E0499)
-    let m: &mut ScanMeta = &mut meta;
-    let cursors = m.cursors.get_mut(&id).expect("just inserted");
-    let mut st = m.states.remove(&id).unwrap_or(serde_json::Value::Null);
+    // 扫描在副本上进行,期间不占 scan_meta:它是所有 Agent 共用的,联网的 Agent
+    // 等响应时一直攥着,另一条通道就没法扫。失败时副本直接丢掉,内存基线原样不动。
+    let (mut cursors, mut state) = if full {
+        (HashMap::new(), serde_json::Value::Null)
+    } else {
+        (baseline.cursors.clone(), baseline.state.clone())
+    };
     let mut ctx = ScanCtx {
         full,
         force_full: false,
         upto: None,
-        cursors,
-        state: &mut st,
+        cursors: &mut cursors,
+        state: &mut state,
     };
     let res = scan_isolated(p, &mut ctx);
     let force_full = ctx.force_full;
-    m.states.insert(id.clone(), st);
-
-    if res.is_err() {
-        m.cursors.insert(id.clone(), baseline.cursors.clone());
-        m.states.insert(id.clone(), baseline.state.clone());
+    if res.is_ok() {
+        let mut meta = lock(scan_meta);
+        meta.cursors.insert(id.clone(), cursors);
+        meta.states.insert(id, state);
     }
     (res, force_full, baseline)
 }
@@ -581,6 +628,48 @@ mod tests {
     use super::*;
     use crate::providers::{AgentProvider, ScanCtx};
     use std::path::PathBuf;
+
+    /// 联网的 Agent 等响应时,另一条通道要能拿到共用的扫描状态
+    #[test]
+    fn scanning_does_not_hold_the_shared_scan_state() {
+        struct Slow(std::sync::Arc<Mutex<ScanMeta>>);
+        impl AgentProvider for Slow {
+            fn id(&self) -> &str {
+                "slow"
+            }
+            fn display_name(&self) -> &str {
+                "Slow"
+            }
+            fn detect(&self) -> bool {
+                true
+            }
+            fn watch_paths(&self) -> Vec<PathBuf> {
+                vec![]
+            }
+            fn uses_network(&self) -> bool {
+                true
+            }
+            fn scan(
+                &self,
+                _ctx: &mut ScanCtx,
+            ) -> crate::error::Result<Vec<crate::model::UsageRecord>> {
+                assert!(self.0.try_lock().is_ok(), "扫描期间占住了 scan_meta");
+                Ok(vec![])
+            }
+        }
+        let path = std::env::temp_dir().join(format!("otr-lane-{}.db", std::process::id()));
+        let store = Store::open(&path).unwrap();
+        let meta = std::sync::Arc::new(Mutex::new(ScanMeta::default()));
+        let slow = Slow(meta.clone());
+        scan_and_store(&store, &meta, &slow, false).0.unwrap();
+        let _ = std::fs::remove_file(path);
+
+        let providers: Vec<Box<dyn AgentProvider>> = vec![Box::new(slow), Box::new(FailingProvider)];
+        let only = |id: &str| HashSet::from([id.to_string()]);
+        assert!(wants_network_scan(&providers, None));
+        assert!(wants_network_scan(&providers, Some(&only("slow"))));
+        assert!(!wants_network_scan(&providers, Some(&only("fake"))));
+    }
 
     struct FailingProvider;
 

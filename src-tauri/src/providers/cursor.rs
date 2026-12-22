@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::cursor_session::{read_access_token, AccessToken};
 use crate::error::{AppError, Result};
+use crate::limits::http::HTTP_CONNECT_TIMEOUT_SECS;
 use crate::model::{now_ms, UsageRecord};
 use crate::paths;
 use crate::providers::{AgentProvider, ScanCtx};
@@ -52,6 +53,10 @@ impl AgentProvider for CursorProvider {
 
     fn parser_version(&self) -> u64 {
         PARSER_VERSION
+    }
+
+    fn uses_network(&self) -> bool {
+        true
     }
 
     /// dashboard 的 tokenUsage.totalCents 是美元
@@ -465,6 +470,8 @@ fn fetch_events(jwt: &str, start_ms: Option<i64>, end_ms: i64) -> Result<FetchOu
     }
 
     let agent = ureq::AgentBuilder::new()
+        // 必须单独设:ureq 的连接超时默认 30 秒,而且盖过下面的总超时
+        .timeout_connect(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build();
 

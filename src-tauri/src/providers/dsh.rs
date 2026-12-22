@@ -262,6 +262,10 @@ struct DshState {
     /// 读盘 + 解析 JSON,"热扫"从 ~0.5s 退化到 ~2s。
     #[serde(default)]
     projcache_cache: HashMap<String, DshFileStamp>,
+    /// 上次读完老布局单文件时,它的指纹 + 当时按记录目录里的会话集合。
+    /// 两样都没变才能跳过:目录里少了一个会话,就轮到单文件来补它。
+    #[serde(default)]
+    legacy_projcache: Option<(DshFileStamp, u64)>,
 }
 
 /// 一个 projcache 文件的 (size, mtime) 指纹。
@@ -1683,6 +1687,39 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// 单文件没变就不重读;但目录里的会话一旦消失,要轮到单文件来补
+    #[test]
+    fn unchanged_legacy_file_is_skipped_until_it_is_needed() {
+        let root = temp_path("dir");
+        let dir = root.join("session_projcache").join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let created = 1_780_000_000_000i64;
+        let record = projcache_record(created, created + 1000, "m");
+        let legacy = serde_json::json!({"tables": {"sessions": {
+            "session-a": record["record"], "session-b": record["record"]
+        }}});
+        fs::write(root.join("session_projcache.json"), legacy.to_string()).unwrap();
+        // 目录里的 a 是坏的:没产出用量,但会挡住单文件里的 a
+        fs::write(dir.join("session-a.json"), b"{").unwrap();
+
+        let mut st = DshState::default();
+        let mut scan = || {
+            let mut out = Vec::new();
+            super::scan_projcache(&mut st, &mut out, &root).unwrap();
+            let ids: Vec<String> = out.into_iter().filter_map(|r| r.session_id).collect();
+            (ids, st.legacy_projcache)
+        };
+        let (ids, first) = scan();
+        assert_eq!(ids, ["session-b"]);
+        assert!(first.is_some());
+        assert_eq!(scan(), (vec![], first));
+        fs::remove_file(dir.join("session-a.json")).unwrap();
+        let (ids, second) = scan();
+        assert_eq!(ids, ["session-a"]);
+        assert_ne!(second, first);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// 两种布局同时存在时,目录里的会话不能被单文件再算一遍(否则用量翻倍)
     #[test]
     fn scan_projcache_does_not_double_count_across_layouts() {
@@ -1997,6 +2034,11 @@ fn scan_projcache(st: &mut DshState, out: &mut Vec<UsageRecord>, storages: &Path
     //    且两种布局的 id 命名没有交叉形式,所以不会重复计)。
     let legacy = storages.join("session_projcache.json"); // storages 直接来自调用方
     if legacy.is_file() {
+        // 老用户的单文件里攒着全部历史会话,每轮整份解析很慢,而它早已不再更新
+        let mark = path_stamp(&legacy).map(|stamp| (stamp, set_hash(&seen)));
+        if mark.is_some() && st.legacy_projcache == mark {
+            return Ok(());
+        }
         let v = read_json_file(&legacy)?;
         if let Some(sessions) = v.pointer("/tables/sessions").and_then(|s| s.as_object()) {
             for (sid, entry) in sessions {
@@ -2008,23 +2050,41 @@ fn scan_projcache(st: &mut DshState, out: &mut Vec<UsageRecord>, storages: &Path
                 scan_projcache_session(st, out, sid, &identity, &rows);
             }
         }
+        st.legacy_projcache = mark;
     }
     Ok(())
+}
+
+/// 与遍历顺序无关的集合指纹
+fn set_hash(ids: &HashSet<String>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    ids.iter().fold(0, |acc: u64, id| {
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        acc.wrapping_add(h.finish())
+    })
 }
 
 /// 取一个目录项自带的 (size, mtime) 指纹。
 /// 刻意用 `DirEntry::metadata()` 而不是 `fs::metadata(entry.path())`:Windows 的目录枚举
 /// 已经把属性一起返回,前者近乎免费,后者是每个文件一次完整 stat(实测 150 倍差距)。
 fn entry_stamp(entry: &std::fs::DirEntry) -> Option<DshFileStamp> {
-    let meta = entry.metadata().ok()?;
+    entry.metadata().ok().map(|meta| meta_stamp(&meta))
+}
+
+fn path_stamp(path: &Path) -> Option<DshFileStamp> {
+    std::fs::metadata(path).ok().map(|meta| meta_stamp(&meta))
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> DshFileStamp {
     let mtime_ms = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    Some(DshFileStamp {
+    DshFileStamp {
         size: meta.len(),
         mtime_ms,
-    })
+    }
 }

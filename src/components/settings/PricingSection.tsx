@@ -78,14 +78,12 @@ export function PricingSection({
   settings,
   models,
   setSettings,
-  save,
   persist,
   confirm,
 }: {
   settings: AppSettings | null;
   models: string[];
   setSettings: (next: AppSettings) => void;
-  save: (next: AppSettings) => Promise<boolean>;
   persist: (next: AppSettings) => Promise<boolean>;
   confirm: (options: ConfirmOptions) => Promise<boolean>;
 }) {
@@ -157,7 +155,7 @@ export function PricingSection({
 
   const persistNow = () => {
     if (!settings) return;
-    void save(settings);
+    void persist(settings);
   };
 
   const clearPrice = (model: string) => {
@@ -169,7 +167,7 @@ export function PricingSection({
     const pricingSource = { ...settings.pricingSource };
     delete pricingSource[model];
     const next = { ...settings, pricing, pricingSource };
-    void save(next);
+    void persist(next);
   };
 
   const selectCandidate = (model: string, cand: ModelsDevCandidate) => {
@@ -197,7 +195,7 @@ export function PricingSection({
   const updateCurrency = (currency: string) => {
     if (!settings) return;
     const next = { ...settings, currency };
-    void save(next);
+    void persist(next);
   };
 
   const updateExchangeRate = (raw: string) => {
@@ -218,7 +216,7 @@ export function PricingSection({
       const res = await fetchUsdCnyRate();
       if (!res) throw new Error("unavailable");
       const next = { ...settings, exchangeRate: res.rate };
-      if (!(await save(next))) {
+      if (!(await persist(next))) {
         setFxState("error");
         setFxMsg("汇率已取到,但没有保存成功");
         return;

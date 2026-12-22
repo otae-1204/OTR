@@ -11,7 +11,8 @@
 //! 3. 代理地址只用于建连,**不进日志、不进返回值**。
 
 use serde_json::Value;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// 单次请求的整体上限(含读取响应体)
 pub const HTTP_TIMEOUT_SECS: u64 = 20;
@@ -216,10 +217,40 @@ fn windows_system_proxies() -> Vec<String> {
     out
 }
 
+/// 系统代理查一次管多久。查一次要起一两个子进程(`reg.exe` / `scutil`),一轮额度
+/// 有十几个请求。只留到够一轮用:用户切换代理后,下一轮就得生效。
+const SYSTEM_PROXY_TTL: Duration = Duration::from_secs(5);
+
+fn cached_system_proxies() -> Vec<String> {
+    static CACHE: ProbeCache = ProbeCache::new();
+    CACHE.get(SYSTEM_PROXY_TTL, system_proxies)
+}
+
+/// 带有效期的探测结果。探测期间握着锁:几个账号同时来问,只探一次。
+struct ProbeCache(Mutex<Option<(Instant, Vec<String>)>>);
+
+impl ProbeCache {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn get(&self, ttl: Duration, probe: impl FnOnce() -> Vec<String>) -> Vec<String> {
+        let mut slot = crate::lock(&self.0);
+        if let Some((at, found)) = slot.as_ref() {
+            if at.elapsed() < ttl {
+                return found.clone();
+            }
+        }
+        let found = probe();
+        *slot = Some((Instant::now(), found.clone()));
+        found
+    }
+}
+
 /// 要依次尝试的代理列表(环境变量优先)
 pub fn proxies() -> Vec<String> {
     let mut out = env_proxies();
-    for p in system_proxies() {
+    for p in cached_system_proxies() {
         if !out.contains(&p) {
             out.push(p);
         }
@@ -502,5 +533,16 @@ mod tests {
         let t = HttpFailure::Transport("timed out".into());
         assert_eq!(t.status(), None);
         assert!(t.message().contains("网络错误"));
+    }
+
+    #[test]
+    fn proxy_probe_runs_once_until_it_expires() {
+        let cache = ProbeCache::new();
+        let old = || vec!["http://old".to_string()];
+        let new = || vec!["http://new".to_string()];
+        let long = Duration::from_secs(60);
+        assert_eq!(cache.get(long, old), old());
+        assert_eq!(cache.get(long, new), old(), "有效期内不重复探测");
+        assert_eq!(cache.get(Duration::ZERO, new), new(), "过期后换成新代理");
     }
 }

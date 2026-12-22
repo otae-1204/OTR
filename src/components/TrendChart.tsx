@@ -276,24 +276,20 @@ export function TrendChart({
         const g = pickGranularity(from, to);
         setGranularity(g);
         setAxisFrom(from);
+        // 两个周期同时发出。不用 Promise.all:本周期先到就先画,上一周期失败也只是少一条虚线
+        const prevRequest = previous
+          ? api
+              .getDaily(agentId, previous.from, previous.to, g, model, modelSplit)
+              .catch((err) => {
+                console.error("[TrendChart] 上一周期 getDaily 失败", err);
+                return null;
+              })
+          : null;
         const data = await api.getDaily(agentId, from, to, g, model, modelSplit);
         if (!active) return;
         setRows(data);
-        if (!previous) return;
-        try {
-          const prev = await api.getDaily(
-            agentId,
-            previous.from,
-            previous.to,
-            g,
-            model,
-            modelSplit,
-          );
-          if (active) setPrevRows(prev);
-        } catch (err) {
-          console.error("[TrendChart] 上一周期 getDaily 失败", err);
-          if (active) setPrevRows(null);
-        }
+        const prev = await prevRequest;
+        if (active) setPrevRows(prev);
       } catch (err) {
         console.error("[TrendChart] getDaily 失败", err);
         if (active) setRows([]);

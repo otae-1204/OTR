@@ -55,6 +55,12 @@ export function SessionTable({
 }: SessionTableProps) {
   const { agentColor } = useTheme();
   const [sessions, setSessions] = useState<SessionUsage[] | null>(null);
+  // 「几分钟前」要自己走时:数据没变时父组件不会重渲染,这一列会停在旧的说法上
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const requestId = useRef(0);
   const filterKey = `${agentId ?? ""}|${from ?? ""}|${to ?? ""}`;
   const filterRef = useRef(filterKey);

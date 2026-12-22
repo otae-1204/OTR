@@ -333,11 +333,11 @@ pub fn refresh(state: &crate::AppState, only: Option<&str>) {
     // 等待期间用户可能刚改过设置。
     let _round = crate::lock(&state.limits_round);
     let plans = resolve_accounts(&crate::lock(&state.settings));
-    let fresh = plans
+    let wanted: Vec<&AccountPlan> = plans
         .iter()
         .filter(|p| only.is_none_or(|id| p.account.id == id))
-        .map(fetch_account)
         .collect();
+    let fresh = fetch_all(&wanted, fetch_account);
     // 写缓存时一直握着设置锁:删除账号也是先拿设置锁再清缓存,这样两边不会交错
     let settings = crate::lock(&state.settings);
     let keep: Vec<String> = resolve_accounts(&settings)
@@ -345,6 +345,50 @@ pub fn refresh(state: &crate::AppState, only: Option<&str>) {
         .map(|p| p.account.id)
         .collect();
     state.limits.merge_current(fresh, &keep);
+}
+
+/// 同时查询的来源数上限。各家耗时主要是等网络,四个就能让总时长接近最慢的那一家
+const MAX_PARALLEL: usize = 4;
+
+/// 并行查一批账号:不同来源同时查,**同一来源的账号一个接一个**。
+///
+/// 续期只发生在同一来源内部,而两个账号可能指向同一份登录态(内置账号与手填同一目录
+/// 的额外账号、大小写或符号链接不同的写法),光比配置认不全。按来源串行,同一个刷新
+/// 令牌就不可能被同时用两次。一家崩溃只丢它自己的结果,旧数字留在缓存里。
+fn fetch_all(
+    plans: &[&AccountPlan],
+    fetch: impl Fn(&AccountPlan) -> ProviderLimits + Sync,
+) -> Vec<ProviderLimits> {
+    let mut queues: Vec<Vec<&AccountPlan>> = Vec::new();
+    for plan in plans {
+        match queues
+            .iter_mut()
+            .find(|q| q[0].account.provider == plan.account.provider)
+        {
+            Some(queue) => queue.push(plan),
+            None => queues.push(vec![plan]),
+        }
+    }
+    let workers = queues.len().min(MAX_PARALLEL);
+    let queues = Mutex::new(queues.into_iter());
+    let done = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let Some(queue) = crate::lock(&queues).next() else {
+                    break;
+                };
+                for plan in queue {
+                    let one = std::panic::AssertUnwindSafe(|| fetch(plan));
+                    match std::panic::catch_unwind(one) {
+                        Ok(got) => crate::lock(&done).push(got),
+                        Err(_) => eprintln!("[otr] 额度查询 panic 已隔离: {}", plan.account.id),
+                    }
+                }
+            });
+        }
+    });
+    done.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 查一个账号。**单个账号失败绝不牵连其它账号**:每个都返回自己的结果。
@@ -1176,5 +1220,44 @@ mod tests {
         )
         .expect_err("不能占用内置 id");
         assert!(err.contains("内置"), "{err}");
+    }
+
+    /// 不同来源同时查,同一来源永远一个接一个(否则同一个刷新令牌可能被用两次);
+    /// 一家崩溃不影响别家
+    #[test]
+    fn sources_run_in_parallel_but_never_twice_at_once() {
+        let plan = |id: &str, provider: &str| AccountPlan {
+            account: crate::settings::LimitAccount {
+                id: id.into(),
+                provider: provider.into(),
+                ..Default::default()
+            },
+            builtin: false,
+        };
+        let plans = [
+            plan("g1", "grok"),
+            plan("g2", "grok"),
+            plan("g3", "grok"),
+            plan("c", "codex"),
+            plan("bad", "kimi"),
+        ];
+        let running = Mutex::new(Vec::<String>::new());
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let fresh = fetch_all(&plans.iter().collect::<Vec<_>>(), |p| {
+            assert_ne!(p.account.id, "bad", "故意崩溃");
+            {
+                let mut now = running.lock().unwrap();
+                assert!(!now.contains(&p.account.provider), "同一来源并发了");
+                now.push(p.account.provider.clone());
+                most.fetch_max(now.len(), std::sync::atomic::Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            running.lock().unwrap().retain(|x| x != &p.account.provider);
+            ProviderLimits::new(&p.account.id, "", &p.account.provider)
+        });
+        let mut ids: Vec<_> = fresh.iter().map(|p| p.account_id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["c", "g1", "g2", "g3"]);
+        assert_eq!(most.into_inner(), 2);
     }
 }

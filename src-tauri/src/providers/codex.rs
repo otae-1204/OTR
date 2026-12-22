@@ -90,11 +90,15 @@ pub fn scan_roots(roots: &[PathBuf], agent: &str, ctx: &mut ScanCtx) -> Result<V
     let mut derived_parents: std::collections::HashSet<String> = std::collections::HashSet::new();
     for file in selected {
         // 子代理/派生会话(session_meta 带 parent_thread_id)的 rollout 会重放
-        // 父线程的全部 token_count 历史,官方 /status 与 CC-Switch 均不计入,跳过
-        if let Some((_, Some(parent))) = session_meta_thread_info(&file) {
-            derived += 1;
-            derived_parents.insert(parent);
-            continue;
+        // 父线程的全部 token_count 历史,官方 /status 与 CC-Switch 均不计入,跳过。
+        // 有游标说明以前已判定过不是派生会话,而 session_meta 是第一行、写下后不再变,
+        // 不必每轮都把历史文件打开一遍。全量重建时游标是空的,照常逐个判定。
+        if !ctx.cursors.contains_key(file.to_string_lossy().as_ref()) {
+            if let Some((_, Some(parent))) = session_meta_thread_info(&file) {
+                derived += 1;
+                derived_parents.insert(parent);
+                continue;
+            }
         }
         if !adopt_thread_cursor(&file, ctx) {
             // resume 换了新文件:里面重放了旧文件已入库的历史,无法精确扣减 → 整 Agent 重建

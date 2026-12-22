@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 
 use crate::lost_history::LostHistory;
 use crate::error::Result;
@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_daily_date ON usage_daily(date);
+-- 主键以 agent 打头,主页「全部 Agent」按日期查时用不上,只能整表扫
+CREATE INDEX IF NOT EXISTS idx_hourly_date ON usage_hourly(date);
 -- 生成速度单独成表:按天 token 常由台账覆盖,耗时只在会话日志里。
 -- 写进 usage_daily 会被台账的先删后写抹掉。
 CREATE TABLE IF NOT EXISTS usage_speed (
@@ -69,6 +71,9 @@ CREATE TABLE IF NOT EXISTS usage_speed (
   PRIMARY KEY (agent, date, model, provider)
 );
 "#;
+
+const SQL_DAILY_DELETE: &str =
+    "DELETE FROM usage_daily WHERE agent=?1 AND date=?2 AND model=?3 AND provider=?4";
 
 const SQL_DAILY_UPSERT: &str = r#"
 INSERT INTO usage_daily (agent,date,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,calls,cost)
@@ -162,12 +167,17 @@ fn bump_data_version(tx: &rusqlite::Transaction) -> Result<()> {
 /// 把一批增量记录写入按天/按小时/会话/元数据表。
 /// 调用方负责事务边界与提交(apply_scan 累加、replace_agent 先清后写)。
 /// 返回**实际写出的行数**:0 表示这批记录什么都没动(扫描很安静时不该推版本号)。
+///
+/// 语句一律 `prepare_cached`:一次重建有近十万条记录、每条最多五句,逐句重新编译
+/// SQL 占了写库时间的大头。
 pub(crate) fn write_records(
     tx: &rusqlite::Transaction,
     records: &[crate::model::UsageRecord],
 ) -> Result<usize> {
     let mut n = 0usize;
     for r in records {
+        let model = r.model.as_deref().unwrap_or_default();
+        let provider = r.provider.as_deref().unwrap_or_default();
         let has_usage = r.total_tokens() > 0 || r.calls > 0 || r.cost.abs() > f64::EPSILON;
         let has_speed = r.writes_speed();
         if has_usage || has_speed {
@@ -180,23 +190,20 @@ pub(crate) fn write_records(
                 // 绝对总量(台账第一次看到某天)要先删后写:同一行可能已被
                 // "按小时表回填"写过,直接累加会双计。
                 if r.absolute_daily {
-                    tx.execute(
-                        "DELETE FROM usage_daily WHERE agent=?1 AND date=?2 AND model=?3 AND provider=?4",
-                        params![
+                    tx.prepare_cached(SQL_DAILY_DELETE)?
+                        .execute(params![
                             r.agent,
                             date,
-                            r.model.clone().unwrap_or_default(),
-                            r.provider.clone().unwrap_or_default(),
-                        ],
-                    )?;
+                            model,
+                            provider,
+                        ])?;
                 }
-                tx.execute(
-                    SQL_DAILY_UPSERT,
-                    params![
+                tx.prepare_cached(SQL_DAILY_UPSERT)?
+                    .execute(params![
                         r.agent,
                         date,
-                        r.model.clone().unwrap_or_default(),
-                        r.provider.clone().unwrap_or_default(),
+                        model,
+                        provider,
                         r.input_tokens as i64,
                         r.output_tokens as i64,
                         r.cache_read_tokens as i64,
@@ -204,18 +211,16 @@ pub(crate) fn write_records(
                         r.reasoning_tokens as i64,
                         r.calls as i64,
                         r.cost,
-                    ],
-                )?;
+                    ])?;
             }
             if has_usage && !r.skip_hourly {
-                tx.execute(
-                    SQL_HOURLY_UPSERT,
-                    params![
+                tx.prepare_cached(SQL_HOURLY_UPSERT)?
+                    .execute(params![
                         r.agent,
                         date,
                         hour,
-                        r.model.clone().unwrap_or_default(),
-                        r.provider.clone().unwrap_or_default(),
+                        model,
+                        provider,
                         r.input_tokens as i64,
                         r.output_tokens as i64,
                         r.cache_read_tokens as i64,
@@ -223,18 +228,16 @@ pub(crate) fn write_records(
                         r.reasoning_tokens as i64,
                         r.calls as i64,
                         r.cost,
-                    ],
-                )?;
+                    ])?;
             }
             // 速度不跟 skip_daily 走:台账负责按天 token 时,日志仍要留下耗时。
             if has_speed {
-                tx.execute(
-                    SQL_SPEED_UPSERT,
-                    params![
+                tx.prepare_cached(SQL_SPEED_UPSERT)?
+                    .execute(params![
                         r.agent,
                         date,
-                        r.model.clone().unwrap_or_default(),
-                        r.provider.clone().unwrap_or_default(),
+                        model,
+                        provider,
                         r.gen_output as i64,
                         r.gen_ms as i64,
                         r.gen_samples as i64,
@@ -243,21 +246,19 @@ pub(crate) fn write_records(
                         r.est_samples as i64,
                         r.ttft_ms as i64,
                         r.ttft_samples as i64,
-                    ],
-                )?;
+                    ])?;
             }
             n += 1;
         }
         if let Some(sid) = &r.session_id {
             let last_ts = r.touch_ts.unwrap_or(r.ts);
             let last_ts = if last_ts > 0 { last_ts } else { now_ms() };
-            tx.execute(
-                SQL_SESSION_UPSERT,
-                params![
+            tx.prepare_cached(SQL_SESSION_UPSERT)?
+                .execute(params![
                     r.agent,
                     sid,
-                    r.model.clone().unwrap_or_default(),
-                    r.provider.clone().unwrap_or_default(),
+                    model,
+                    provider,
                     r.input_tokens as i64,
                     r.output_tokens as i64,
                     r.cache_read_tokens as i64,
@@ -266,19 +267,16 @@ pub(crate) fn write_records(
                     r.calls as i64,
                     r.cost,
                     last_ts,
-                ],
-            )?;
-            tx.execute(
-                SQL_META_UPSERT,
-                params![
+                ])?;
+            tx.prepare_cached(SQL_META_UPSERT)?
+                .execute(params![
                     r.agent,
                     sid,
                     r.project,
                     r.title,
                     if r.ts > 0 { Some(r.ts) } else { None },
                     last_ts,
-                ],
-            )?;
+                ])?;
             n += 1;
         }
     }
@@ -287,11 +285,11 @@ pub(crate) fn write_records(
 
 /// 单独写与事务内写共用一份 SQL(Transaction 可以当 Connection 用)
 fn upsert_cursor(conn: &Connection, agent: &str, path: &str, cursor: &FileCursor) -> Result<()> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO file_cursors (agent, path, data) VALUES (?1, ?2, ?3)
          ON CONFLICT(agent, path) DO UPDATE SET data = excluded.data",
-        params![agent, path, serde_json::to_string(cursor)?],
-    )?;
+    )?
+    .execute(params![agent, path, serde_json::to_string(cursor)?])?;
     Ok(())
 }
 
@@ -369,6 +367,9 @@ impl<'a> CostBasis<'a> {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// 只读连接,界面查询专用。全量重建会占住写连接好几秒,共用一个连接时
+    /// 这段时间里所有页面都查不出数据;WAL 下读写互不阻塞,读到的是上一次提交的内容。
+    reader: Mutex<Connection>,
 }
 
 impl Store {
@@ -377,12 +378,25 @@ impl Store {
         crate::lock(&self.conn)
     }
 
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        crate::lock(&self.reader)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        // WAL 下 NORMAL 只在 checkpoint 时落盘,不必每次提交都等磁盘。断电最多丢最后几次提交,
+        // 库不会坏;用量和游标在同一个事务里一起退回,下次扫描会补上,不会漏计或双计。
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
         ensure_speed_columns(&conn)?;
+        // 必须在建表之后打开:只读连接自己建不了库
+        let reader = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
+            reader: Mutex::new(reader),
         })
     }
 
@@ -663,7 +677,7 @@ impl Store {
     }
 
     pub fn totals_for_date(&self, date: &str) -> Result<Totals> {
-        let conn = self.conn();
+        let conn = self.reader();
         Self::totals_eq(&conn, date)
     }
 
@@ -674,7 +688,7 @@ impl Store {
     /// now_ms(),每轮都变 → App.tsx 的 refreshKey 每 30 秒变一次 → 连锁触发
     /// get_range_summary + get_daily + get_sessions 共 6 次 invoke。
     pub fn summary(&self) -> Result<UsageSummary> {
-        let conn = self.conn();
+        let conn = self.reader();
         let today = today_str();
 
         let mut by_agent = Vec::new();
@@ -725,13 +739,7 @@ impl Store {
         // 峰谷占比;None = 不做峰谷(平价计价,与加峰谷之前逐位一致)
         peaks: Option<&crate::peak::PeakShares>,
     ) -> Result<RangeSummary> {
-        let conn = self.conn();
-        let base_sql = "SELECT COALESCE(NULLIF(model,''),'(未知模型)'), agent,
-                        SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
-                        SUM(cache_write_tokens), SUM(calls), SUM(cost)
-                 FROM usage_daily WHERE date >= ?1 AND date <= ?2 {agent_cond}
-                 GROUP BY model, agent";
-
+        let conn = self.reader();
         fn merge(dst: &mut Totals, src: &Totals) {
             dst.input_tokens += src.input_tokens;
             dst.output_tokens += src.output_tokens;
@@ -750,15 +758,26 @@ impl Store {
             dst.ttft_samples += src.ttft_samples;
         }
 
-        // 折叠 (model, agent) 行:tokens 合计 + 成本(定价覆盖 / 币种归一化)
-        fn fold_rows(
-            stmt: &mut rusqlite::Statement,
-            params: &[&dyn rusqlite::ToSql],
-            basis: &CostBasis,
-            peaks: Option<&crate::peak::PeakShares>,
-            mut sink: impl FnMut(&str, &str, Totals),
-        ) -> Result<()> {
-            let rows = stmt.query_map(params, |row| {
+        let enabled_ok = |id: &str| match enabled_agents {
+            None => true,
+            Some(list) => list.iter().any(|a| a == id),
+        };
+
+        // 一遍扫描出三份合计:
+        // - totals / by_model 跟随选中的 Agent;没选时排除设置里停用的;
+        // - by_agent 给卡片用,不受选中影响,始终排除停用的。
+        let mut totals = Totals::default();
+        let mut model_map: HashMap<String, Totals> = HashMap::new();
+        let mut agent_map: HashMap<String, Totals> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(NULLIF(model,''),'(未知模型)'), agent,
+                        SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
+                        SUM(cache_write_tokens), SUM(calls), SUM(cost)
+                 FROM usage_daily WHERE date >= ?1 AND date <= ?2
+                 GROUP BY model, agent",
+            )?;
+            let rows = stmt.query_map(params![from, to], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -766,61 +785,24 @@ impl Store {
                 ))
             })?;
             for r in rows {
-                let (model, agent, mut t) = r?;
+                let (model, ag, mut t) = r?;
+                let enabled = enabled_ok(&ag);
+                let selected = agent.map_or(enabled, |want| want == ag);
+                if !enabled && !selected {
+                    continue;
+                }
                 let raw_cost = t.cost;
                 // 这里是区间聚合(不逐日),所以取该模型的区间整体峰值占比
                 let peak = peaks.map(|p| p.model_share(&model)).unwrap_or_default();
-                t.cost = basis.row_cost(&model, &agent, &t, raw_cost, peak);
-                sink(&model, &agent, t);
-            }
-            Ok(())
-        }
-
-        let enabled_ok = |id: &str| match enabled_agents {
-            None => true,
-            Some(list) => list.iter().any(|a| a == id),
-        };
-
-        // Q1:按 Agent 过滤 → totals + by_model;未指定 Agent 时排除已停用的
-        let mut totals = Totals::default();
-        let mut model_map: std::collections::HashMap<String, Totals> =
-            std::collections::HashMap::new();
-        {
-            let sql = base_sql.replace("{agent_cond}", "AND (?3 IS NULL OR agent = ?3)");
-            let mut stmt = conn.prepare(&sql)?;
-            fold_rows(
-                &mut stmt,
-                &[&from, &to, &agent],
-                basis,
-                peaks,
-                |model, ag, t| {
-                    if agent.is_none() && !enabled_ok(ag) {
-                        return;
-                    }
+                t.cost = basis.row_cost(&model, &ag, &t, raw_cost, peak);
+                if selected {
                     merge(&mut totals, &t);
-                    merge(model_map.entry(model.to_string()).or_default(), &t);
-                },
-            )?;
-        }
-
-        // Q2:不按选中 Agent 过滤 → by_agent(卡片用);仍排除设置里停用的
-        let mut agent_map: std::collections::HashMap<String, Totals> =
-            std::collections::HashMap::new();
-        {
-            let sql = base_sql.replace("{agent_cond}", "");
-            let mut stmt = conn.prepare(&sql)?;
-            fold_rows(
-                &mut stmt,
-                &[&from, &to],
-                basis,
-                peaks,
-                |_model, ag, t| {
-                    if !enabled_ok(ag) {
-                        return;
-                    }
-                    merge(agent_map.entry(ag.to_string()).or_default(), &t);
-                },
-            )?;
+                    merge(model_map.entry(model).or_default(), &t);
+                }
+                if enabled {
+                    merge(agent_map.entry(ag).or_default(), &t);
+                }
+            }
         }
 
         attach_speed(
@@ -868,13 +850,26 @@ impl Store {
     /// 只读 usage_hourly:它记的是**真实发生的小时**,是判断峰谷的唯一依据。
     /// 按天表没有小时信息,所以峰谷只能挂在这份占比上,而 token 数仍取按天表 ——
     /// 两张表本机差 8%(按小时表缺近期日),拿按小时表出总额会让日总额跳变。
+    ///
+    /// 只统计 `pricing` 里填了高峰价的模型:别的模型算出占比也用不上
+    /// (见 `CostBasis::row_cost`)。一个都没填时不查库,全部时间范围下这是最慢的一条查询。
     pub fn peak_shares(
         &self,
         agent: Option<&str>,
         from: &str,
         to: &str,
+        pricing: &HashMap<String, PriceEntry>,
     ) -> Result<crate::peak::PeakShares> {
-        let conn = self.conn();
+        let models: Vec<&String> = pricing
+            .iter()
+            .filter(|(_, price)| price.peak.is_some())
+            .map(|(model, _)| model)
+            .collect();
+        if models.is_empty() {
+            return Ok(crate::peak::PeakShares::default());
+        }
+        let models = serde_json::to_string(&models)?;
+        let conn = self.reader();
         let mut shares = crate::peak::PeakShares::default();
         let mut stmt = conn.prepare(
             "SELECT date, hour, model, provider,
@@ -882,9 +877,12 @@ impl Store {
                     SUM(cache_read_tokens), SUM(cache_write_tokens)
              FROM usage_hourly
              WHERE date >= ?1 AND date <= ?2 AND (?3 IS NULL OR agent = ?3)
+               AND model IN (SELECT value FROM json_each(?4))
              GROUP BY date, hour, model, provider",
         )?;
-        let rows = stmt.query_map(params![from, to, agent], |row| {
+        // 结果按 date, hour 排好序:同一小时的各个模型挨着,时区换算只做一次
+        let mut hour_slot: Option<(String, i64, bool)> = None;
+        let rows = stmt.query_map(params![from, to, agent, models], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -899,7 +897,14 @@ impl Store {
         for row in rows {
             let (date, hour, model, provider, input, output, cr, cw) = row?;
             // 该小时整体落在高峰或整体落在平价 —— 一小时就是一个档,没有"部分高峰"
-            let on = crate::peak::is_peak_hour(&date, hour);
+            let on = match &hour_slot {
+                Some((d, h, on)) if *d == date && *h == hour => *on,
+                _ => {
+                    let on = crate::peak::is_peak_hour(&date, hour);
+                    hour_slot = Some((date.clone(), hour, on));
+                    on
+                }
+            };
             shares.add(
                 &date,
                 &model,
@@ -913,7 +918,7 @@ impl Store {
 
     /// 出现过的全部模型名(设置页定价表用)
     pub fn list_models(&self) -> Result<Vec<String>> {
-        let conn = self.conn();
+        let conn = self.reader();
         let mut stmt = conn
             .prepare("SELECT DISTINCT model FROM usage_daily WHERE model != '' ORDER BY model")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -931,7 +936,7 @@ impl Store {
         model: Option<&str>,
         by_model: bool,
     ) -> Result<Vec<DailyUsage>> {
-        let conn = self.conn();
+        let conn = self.reader();
         let model = model.filter(|m| !m.is_empty());
         // 空模型在占比里显示成「(未知模型)」,过滤和拆分都用同一套换算。
         let model_sql =
@@ -1005,7 +1010,7 @@ impl Store {
         model: Option<&str>,
         enabled: Option<&[String]>,
     ) -> Result<Vec<HourProfile>> {
-        let conn = self.conn();
+        let conn = self.reader();
         let model = model.filter(|m| !m.is_empty());
         let mut stmt = conn.prepare(
             "SELECT hour, agent,
@@ -1071,7 +1076,7 @@ impl Store {
         // 峰谷占比;None = 平价计价
         peaks: Option<&crate::peak::PeakShares>,
     ) -> Result<Vec<SessionUsage>> {
-        let conn = self.conn();
+        let conn = self.reader();
         let enabled_json = match enabled_agents {
             None => "null".to_string(),
             Some(list) => serde_json::to_string(list).unwrap_or_else(|_| "[]".into()),
@@ -1182,7 +1187,7 @@ impl Store {
     }
 
     pub fn agent_all(&self) -> Result<HashMap<String, Totals>> {
-        let conn = self.conn();
+        let conn = self.reader();
         let mut stmt = conn.prepare(
             "SELECT agent, SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens),
                     SUM(cache_write_tokens), SUM(calls), SUM(cost)
@@ -1230,7 +1235,7 @@ impl Store {
     }
 
     pub fn get_kv(&self, key: &str) -> Option<String> {
-        let conn = self.conn();
+        let conn = self.reader();
         conn.query_row("SELECT v FROM kv WHERE k=?1", params![key], |row| {
             row.get::<_, String>(0)
         })
@@ -1867,7 +1872,7 @@ mod tests {
         apply(&store, &[peak_hour, off_hour]);
 
         let shares = store
-            .peak_shares(Some("dsh"), "2026-09-21", "2026-09-21")
+            .peak_shares(Some("dsh"), "2026-09-21", "2026-09-21", &peak_priced("m"))
             .unwrap();
         let got = shares.get("2026-09-21", "m", "p");
         assert!((got.input - 0.75).abs() < 1e-9, "30/40 在高峰: {got:?}");
@@ -1880,7 +1885,7 @@ mod tests {
         weekend.input_tokens = 5;
         apply(&store, &[weekend]);
         let shares = store
-            .peak_shares(Some("dsh"), "2026-09-19", "2026-09-19")
+            .peak_shares(Some("dsh"), "2026-09-19", "2026-09-19", &peak_priced("m"))
             .unwrap();
         assert_eq!(shares.get("2026-09-19", "m", "p").input, 0.0);
         let _ = std::fs::remove_file(path);
@@ -1907,10 +1912,95 @@ mod tests {
         apply(&store, &[on, at(12, 100, 0)]);
 
         let got = store
-            .peak_shares(None, "2026-09-01", "2026-09-30")
+            .peak_shares(None, "2026-09-01", "2026-09-30", &peak_priced("m"))
             .unwrap()
             .model_share("m");
         assert_eq!((got.output, got.cache_read), (0.0, 1.0), "got {got:?}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 只给一个模型填了高峰价的定价表
+    fn peak_priced(model: &str) -> HashMap<String, PriceEntry> {
+        let price = PriceEntry {
+            peak: Some(Default::default()),
+            ..Default::default()
+        };
+        HashMap::from([(model.to_string(), price)])
+    }
+
+    /// 没填高峰价的模型不用统计;填了的,占比不受同一小时里别的模型影响
+    #[test]
+    fn peak_shares_only_cover_models_with_a_peak_price() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        let on = (0..24).find(|h| crate::peak::is_peak_hour("2026-09-21", *h));
+        let off = (0..24).find(|h| !crate::peak::is_peak_hour("2026-09-21", *h));
+        let at = |model: &str, hour: Option<i64>, input: u64| {
+            let mut r = record();
+            r.model = Some(model.into());
+            r.bucket_date = Some("2026-09-21".into());
+            r.bucket_hour = hour;
+            r.input_tokens = input;
+            r
+        };
+        apply(&store, &[at("m", on, 30), at("m", off, 10), at("other", on, 99)]);
+        let get = |pricing: &HashMap<String, PriceEntry>| {
+            store
+                .peak_shares(None, "2026-09-21", "2026-09-21", pricing)
+                .unwrap()
+        };
+        let got = get(&peak_priced("m"));
+        assert_eq!(got.model_share("m").input, 0.75);
+        assert_eq!(got.model_share("other").input, 0.0);
+        assert_eq!(get(&HashMap::new()).model_share("m").input, 0.0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 重建占着写连接时,界面查询照样能返回,读到的是上一次提交的数据
+    #[test]
+    fn queries_do_not_wait_for_the_writer() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        apply(&store, &[record()]);
+        let before = store.agent_all().unwrap()["dsh"].total_tokens;
+        let mut writer = store.conn();
+        let tx = writer.transaction().unwrap();
+        tx.execute("DELETE FROM usage_daily", []).unwrap();
+        assert_eq!(store.agent_all().unwrap()["dsh"].total_tokens, before);
+        tx.commit().unwrap();
+        drop(writer);
+        assert!(store.agent_all().unwrap().is_empty(), "提交后立即可见");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 选中的 Agent 决定总数和模型占比;卡片始终列全部启用的 Agent
+    #[test]
+    fn range_summary_totals_follow_selection_but_cards_do_not() {
+        let path = temp_db();
+        let store = Store::open(&path).unwrap();
+        let of = |agent: &str, input: u64| {
+            let mut r = record();
+            r.agent = agent.into();
+            r.input_tokens = input;
+            r
+        };
+        apply(&store, &[of("a", 1_000), of("b", 2_000), of("off", 4_000)]);
+        let (none, cur) = (HashMap::new(), HashMap::new());
+        let basis = CostBasis::new(&none, 7.0, &cur);
+        let enabled = ["a".to_string(), "b".to_string()];
+        let run = |agent| {
+            let s = store
+                .range_summary(agent, "2000-01-01", "2100-01-01", &basis, Some(&enabled), None)
+                .unwrap();
+            let cards: Vec<u64> = s.by_agent.iter().map(|a| a.totals.input_tokens).collect();
+            let models: u64 = s.by_model.iter().map(|m| m.totals.input_tokens).sum();
+            assert_eq!(models, s.totals.input_tokens);
+            (s.totals.input_tokens, cards)
+        };
+        assert_eq!(run(None), (3_000, vec![2_000, 1_000]));
+        assert_eq!(run(Some("a")), (1_000, vec![2_000, 1_000]));
+        // 直接点名一个停用的 Agent,仍给出它自己的数字
+        assert_eq!(run(Some("off")), (4_000, vec![2_000, 1_000]));
         let _ = std::fs::remove_file(path);
     }
 

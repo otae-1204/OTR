@@ -65,7 +65,7 @@
 
 **凭据边界：** Tauri 命令只返回「在不在」，永不返回密钥值。OTR 只读 Codex 的 `auth.json` 和 Cursor 的 `state.vscdb`。Cursor 的 `accessToken` 若是 `cursor-safe-storage` 密文，只在内存里用本机 OSCrypt 密钥解开，不写回。Grok 的访问令牌还有效时也不改文件；到期前 5 分钟内，用同一条的 `refresh_token` 向 `oidc_issuer` 发现的 token 端点续一次，成功后只替换该账号的 `key`、`refresh_token`、`expires_at`。StepFun 查询返回凭据失效时续一次，成功后只替换原凭据里的 `Oasis-Token`。两边失败都不覆盖旧值。
 
-**扫描隔离：** 用 `crate::lock`，不要 `unwrap()` 一把可能被后台线程毒化的锁。`run_scan` 和额度循环都包了 `catch_unwind`。`RescanGate` 保证同时只有一个扫描线程。
+**扫描隔离：** 用 `crate::lock`，不要 `unwrap()` 一把可能被后台线程毒化的锁。`run_scan` 和额度循环都包了 `catch_unwind`。本地日志和联网的 Cursor 各一条扫描通道，每条同时只有一轮。
 
 **Grok 用量不要双重计算：** 只认 `updates.jsonl` 里 `turn_completed` 的增量。不要读 `unified.jsonl` 或 `signals.json`。子会话整段跳过。同一 `prompt_id` 是快照，后写更大只补差额。`inputTokens` 是否已含缓存，要按文件顶部注释的条件判断，不能一律相减。
 

@@ -66,7 +66,7 @@ fn acc_pricing_and_peak() {
     let from = "2000-01-01"; let to = "2100-01-01";
     let cost_of = |s: &Settings, use_peak: bool| -> (f64, HashMap<String, f64>) {
         let base = CostBasis::new(&s.pricing, s.exchange_rate, &cur);
-        let peaks = store.peak_shares(None, from, to).unwrap();
+        let peaks = store.peak_shares(None, from, to, &s.pricing).unwrap();
         let basis = if use_peak { base.with_peaks(&peaks) } else { base };
         let r = store.range_summary(None, from, to, &basis, None, if use_peak { Some(&peaks) } else { None }).unwrap();
         (r.totals.cost, r.by_model.iter().map(|m| (m.model.clone(), m.totals.cost)).collect())
@@ -90,7 +90,7 @@ fn acc_pricing_and_peak() {
 
     // A7:峰值只影响成本、不影响 token 数
     let base = CostBasis::new(&after.pricing, after.exchange_rate, &cur);
-    let peaks = store.peak_shares(None, from, to).unwrap();
+    let peaks = store.peak_shares(None, from, to, &after.pricing).unwrap();
     let r_off = store.range_summary(None, from, to, &base, None, None).unwrap();
     let r_on = store.range_summary(None, from, to, &base.with_peaks(&peaks), None, Some(&peaks)).unwrap();
     assert_eq!(r_off.totals.total_tokens, r_on.totals.total_tokens, "峰谷不能改变 token 数");

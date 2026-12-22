@@ -11,6 +11,15 @@ const POLL_INTERVAL_MS = 30_000;
 const EVENT_DEBOUNCE_MS = 300;
 
 /**
+ * 内容没变就沿用旧对象。每次 IPC 返回的都是新对象,直接 setState 会让整个主页
+ * (含几张图表)每 30 秒白白重画一遍。
+ */
+function keepIfSame<T>(next: T): (prev: T | null) => T {
+  return (prev) =>
+    prev !== null && JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+}
+
+/**
  * 全局用量数据:一次拉取 summary + agents;
  * - loading 仅在首次加载为 true(骨架屏),refresh 为后台静默刷新;
  * - 订阅 "usage://updated" 事件 + 30s 兜底轮询,卸载时全部清理。
@@ -44,9 +53,9 @@ export function useUsageData() {
             api.getSettings(),
           ]);
           if (!mountedRef.current) return;
-          setSummary(nextSummary);
-          setAgents(nextAgents);
-          setSettings(nextSettings);
+          setSummary(keepIfSame(nextSummary));
+          setAgents(keepIfSame(nextAgents));
+          setSettings(keepIfSame(nextSettings));
         } catch (err) {
           console.error("[useUsageData] 拉取数据失败", err);
         } finally {

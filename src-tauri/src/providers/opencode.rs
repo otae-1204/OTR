@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::error::Result;
 use crate::model::{now_ms, plausible_gen_ms, UsageRecord};
 use crate::paths;
+use crate::providers::jsonl_util;
 use crate::providers::{AgentProvider, ScanCtx};
 
 pub struct OpencodeProvider;
@@ -50,10 +51,53 @@ impl AgentProvider for OpencodeProvider {
     }
 
     fn scan(&self, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
-        let mut st: OcState = serde_json::from_value(std::mem::take(ctx.state)).unwrap_or_default();
-        let records = scan_sessions(&mut st)?;
-        *ctx.state = serde_json::to_value(&st).unwrap_or(Value::Null);
-        Ok(records)
+        scan_db(&paths::opencode_db(), ctx)
+    }
+}
+
+/// 库没变就不读。每轮都要把全部消息取出来解析 JSON,而别的 Agent 一写日志也会触发扫描。
+/// 全量重建时 state 已清空,指纹不在,一定会读。
+fn scan_db(db: &Path, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
+    // 必须在读之前取:读的过程中又有写入时,下一轮指纹对不上,会重新读
+    let stamp = DbStamp::of(db);
+    if !ctx.full && ctx.state.get("stamp") == serde_json::to_value(stamp).ok().as_ref() {
+        return Ok(vec![]);
+    }
+    let mut st: OcState = serde_json::from_value(std::mem::take(ctx.state)).unwrap_or_default();
+    st.stamp = None;
+    let (records, complete) = scan_sessions(db, &mut st)?;
+    // 没读全的下次还要再读;刚写过的也不记:同一时刻的后一次写入,修改时间可能不变
+    if complete && !stamp.is_fresh() {
+        st.stamp = Some(stamp);
+    }
+    *ctx.state = serde_json::to_value(&st).unwrap_or(Value::Null);
+    Ok(records)
+}
+
+/// 库文件和 -wal 的大小、修改时间。WAL 模式下新数据先写进 -wal,只看库文件会漏。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct DbStamp {
+    db: (u64, i64),
+    wal: (u64, i64),
+}
+
+impl DbStamp {
+    fn of(db: &Path) -> Self {
+        let one = |path: &Path| {
+            (
+                std::fs::metadata(path).map_or(0, |m| m.len()),
+                jsonl_util::file_mtime_ms(path),
+            )
+        };
+        Self {
+            db: one(db),
+            wal: one(&db.with_extension("db-wal")),
+        }
+    }
+
+    fn is_fresh(&self) -> bool {
+        now_ms() - self.db.1.max(self.wal.1) < 2_000
     }
 }
 
@@ -111,18 +155,20 @@ struct OcState {
     /// key: session\x01model\x01provider。消息耗时的绝对值,只把增长写成估算速度。
     #[serde(default)]
     speed: HashMap<String, OcSpeed>,
+    /// 上次完整读过的库的指纹
+    #[serde(default)]
+    stamp: Option<DbStamp>,
 }
 
-/// session 表直接给出按会话聚合的 token 列;模型字段是 JSON 字符串 {"id","providerID","variant"}
-fn scan_sessions(st: &mut OcState) -> Result<Vec<UsageRecord>> {
-    let db = paths::opencode_db();
+/// 返回 (记录, 是否读全)。session 表直接给出按会话聚合的 token 列;模型字段是 JSON 字符串 {"id","providerID","variant"}
+fn scan_sessions(db: &Path, st: &mut OcState) -> Result<(Vec<UsageRecord>, bool)> {
     if !db.is_file() {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     // 优先只读打开;WAL 库在无 -shm 时只读会失败,此时退回普通打开(SQLite 自身加锁,查询瞬时完成)
-    let conn = match Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    let conn = match Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(c) => c,
-        Err(_) => Connection::open(&db)?,
+        Err(_) => Connection::open(db)?,
     };
     let mut stmt = match conn.prepare(
         "SELECT id, title, directory, cost, tokens_input, tokens_output, tokens_reasoning,
@@ -133,7 +179,7 @@ fn scan_sessions(st: &mut OcState) -> Result<Vec<UsageRecord>> {
         // 表结构可能随版本变化,宽容降级
         Err(e) => {
             eprintln!("[opencode] query: {e}");
-            return Ok(vec![]);
+            return Ok((vec![], false));
         }
     };
     let rows = stmt.query_map([], |row| {
@@ -154,13 +200,17 @@ fn scan_sessions(st: &mut OcState) -> Result<Vec<UsageRecord>> {
     })?;
 
     let mut out = Vec::new();
+    let mut complete = true;
     let mut alive: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut session_ts: HashMap<String, i64> = HashMap::new();
     for row in rows {
         let (sid, title, directory, cost, tin, tout, tre, tcr, tcw, model, created, updated) =
             match row {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
             };
         alive.insert(sid.clone());
         let cur = OcEntry {
@@ -206,9 +256,12 @@ fn scan_sessions(st: &mut OcState) -> Result<Vec<UsageRecord>> {
     drop(stmt);
     match load_message_speeds(&conn) {
         Ok(snaps) => out.extend(speed_deltas(&mut st.speed, snaps, &session_ts)),
-        Err(e) => eprintln!("[opencode] message speed: {e}"),
+        Err(e) => {
+            complete = false;
+            eprintln!("[opencode] message speed: {e}");
+        }
     }
-    Ok(out)
+    Ok((out, complete))
 }
 
 /// message.data 里的 time.created → time.completed 才是单次请求耗时。
@@ -349,6 +402,58 @@ fn speed_deltas(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 库没变就不再读;库或 -wal 变了、以及全量重建时必须读
+    #[test]
+    fn unchanged_database_is_not_read_again() {
+        let dir = std::env::temp_dir().join(format!("otr-oc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("opencode.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE session (id, title, directory, cost, tokens_input, tokens_output,
+               tokens_reasoning, tokens_cache_read, tokens_cache_write, model, time_created,
+               time_updated);
+             CREATE TABLE message (session_id, data);
+             INSERT INTO session VALUES ('s','t','/p',0.0,100,0,0,0,0,NULL,1,1);",
+        )
+        .unwrap();
+        // 把修改时间拨回一小时前:刚写过的库不记指纹
+        let age = |secs: u64| {
+            for path in [db.clone(), db.with_extension("db-wal")] {
+                let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+                let f = std::fs::File::options().append(true).open(path).unwrap();
+                f.set_modified(t).unwrap();
+            }
+        };
+        let mut state = Value::Null;
+        let mut scan = |full: bool| {
+            if full {
+                state = Value::Null;
+            }
+            let mut ctx = ScanCtx {
+                full,
+                force_full: false,
+                upto: None,
+                cursors: &mut HashMap::new(),
+                state: &mut state,
+            };
+            let input: u64 = scan_db(&db, &mut ctx).unwrap().iter().map(|r| r.input_tokens).sum();
+            let stamped = !state["stamp"].is_null();
+            (input, stamped)
+        };
+        assert_eq!(scan(false), (100, false), "刚写过,不能记指纹");
+        age(3_600);
+        assert_eq!(scan(false), (0, true));
+        assert_eq!(scan(false), (0, true));
+        conn.execute("UPDATE session SET tokens_input = 130", []).unwrap();
+        age(3_000);
+        assert_eq!(scan(false), (30, true), "只有 -wal 变了也要读到");
+        assert_eq!(scan(true), (130, true));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn reasoning_counts_once_in_the_official_total() {

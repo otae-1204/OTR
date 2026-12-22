@@ -120,6 +120,15 @@ pub fn scan_root(root: &Path, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
             if !updates.is_file() {
                 continue;
             }
+            // 用量只来自 updates.jsonl 的新增行。读到末尾且没有新内容的,不必再解析
+            // 它的 summary.json;历史会话占绝大多数。全量重建时游标是空的,一个都不会跳。
+            if ctx
+                .cursors
+                .get(updates.to_string_lossy().as_ref())
+                .is_some_and(|c| fs::metadata(&updates).is_ok_and(|m| m.len() == c.offset))
+            {
+                continue;
+            }
             let Some(session_id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
                 continue;
             };
@@ -147,6 +156,10 @@ pub fn scan_root(root: &Path, ctx: &mut ScanCtx) -> Result<Vec<UsageRecord>> {
                 }
             }
         }
+    }
+
+    if sessions.is_empty() {
+        return Ok(vec![]);
     }
 
     // 普通会话在前,fork / worktree 在后:同一 prompt_id 留下父会话的项目和标题。
@@ -813,6 +826,28 @@ mod tests {
         assert_eq!(copied.project.as_deref(), Some(r"D:\work"));
         assert!(recs.iter().any(|r| r.input_tokens == 4 && r.session_id.as_deref() == Some("fork")));
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// 没有新内容的会话连 summary 都不读;有新增的照常带上最新标题计入
+    #[test]
+    fn unchanged_sessions_are_skipped_without_losing_new_turns() {
+        let root = temp_root("idle");
+        let usage = r#"{"inputTokens":10,"outputTokens":1}"#;
+        let line = |id: &str| turn(id, usage) + "\n";
+        write_session(&root, "idle", Some("{}"), &line("p1"));
+        write_session(&root, "busy", Some("{}"), &line("p2"));
+        let (mut cursors, mut state) = (HashMap::new(), Value::Null);
+        assert_eq!(scan_root(&root, &mut ctx(&mut cursors, &mut state)).unwrap().len(), 2);
+
+        let kept = state.clone();
+        assert!(scan_root(&root, &mut ctx(&mut cursors, &mut state)).unwrap().is_empty());
+        assert_eq!(state, kept, "跳过时已入账的快照不能丢");
+
+        write_session(&root, "busy", Some(r#"{"title":"新标题"}"#), &(line("p2") + &line("p3")));
+        let got = scan_root(&root, &mut ctx(&mut cursors, &mut state)).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].title.as_deref(), Some("新标题"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

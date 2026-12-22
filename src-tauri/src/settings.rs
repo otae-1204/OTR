@@ -208,7 +208,7 @@ impl LimitAccount {
 }
 
 /// 用户自定义 Agent:复用内置解析器,指向任意数据目录
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomAgentConfig {
     pub id: String,
@@ -322,6 +322,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 换成 `next` 之后要不要重新扫描、重挂监听:只有启停或增删改 Agent 才需要。
+    /// 单价、汇率、币种、主题都是查询或显示时才用,与扫描无关。
+    pub fn agents_changed(&self, next: &Settings) -> bool {
+        self.enabled_agents != next.enabled_agents || self.custom_agents != next.custom_agents
+    }
+
     pub fn load(path: &Path) -> Self {
         // 下面的补录会立刻回写。读不出来的文件只有备份成功之后才允许覆盖,
         // 否则一次解析失败就把用户的定价、自定义 Agent、额度账号永久换成默认值。
@@ -808,5 +814,33 @@ mod tests {
         assert!(Settings::default().save(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_agent_changes_call_for_a_scan() {
+        let base = Settings::default();
+        let mut next = base.clone();
+        next.exchange_rate = 9.9;
+        next.currency = "USD".into();
+        next.theme_id = "warm-paper".into();
+        next.pricing.insert("m".into(), PriceEntry::default());
+        assert!(!base.agents_changed(&next));
+
+        let mut toggled = base.clone();
+        toggled.enabled_agents.pop();
+        assert!(base.agents_changed(&toggled));
+
+        let mut added = base.clone();
+        added.custom_agents.push(CustomAgentConfig {
+            id: "x".into(),
+            name: "X".into(),
+            kind: "codex".into(),
+            dir: "/a".into(),
+        });
+        assert!(base.agents_changed(&added));
+        // 同一个自定义 Agent 换了目录,也要重扫
+        let mut moved = added.clone();
+        moved.custom_agents[0].dir = "/b".into();
+        assert!(added.agents_changed(&moved));
     }
 }

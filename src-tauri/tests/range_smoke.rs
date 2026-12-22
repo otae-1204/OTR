@@ -57,7 +57,7 @@ fn range_summary_combos() {
     let enabled = settings.enabled_agents.clone();
     // 峰谷占比:与 commands.rs 一致地从按小时表算,让这里跑的就是真实计价路径
     let peaks = store
-        .peak_shares(None, "2000-01-01", "2100-01-01")
+        .peak_shares(None, "2000-01-01", "2100-01-01", &settings.pricing)
         .expect("peak_shares ok");
     let basis = basis.with_peaks(&peaks);
 

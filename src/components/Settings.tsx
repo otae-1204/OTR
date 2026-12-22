@@ -249,7 +249,6 @@ export function Settings({
               settings={settings}
               models={models}
               setSettings={setSettings}
-              save={save}
               persist={persist}
               confirm={confirm}
             />

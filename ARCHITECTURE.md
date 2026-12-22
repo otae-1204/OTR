@@ -59,7 +59,7 @@
 
 1. 启动:`paths` 探测各 Agent 数据目录 → Provider `detect()` 判断装没装
 2. 首次:`run_scan(app, false, None)` 增量扫描(不是 wipe 全量重建)→ 写 SQLite
-3. 运行中:`watcher` 监听已启用 Provider 的数据目录,防抖 2 秒
+3. 运行中:`watcher` 监听已启用 Provider 的数据目录,防抖 2 秒,只扫有变动的那几家(见 §4.4)
 4. 文件变化 → 对应 Provider 按游标增量解析 → 产出 `UsageRecord` → 写 SQLite
 5. 真有数据变化时递增 kv `data_version` → 发事件 `usage://updated`(只带信号)
 6. 前端重新拉 summary;子组件靠 `dataVersion` 决定要不要重拉明细
@@ -196,13 +196,24 @@ pub struct UsageRecord {
 `get_range_summary` / `get_daily` / `get_sessions` 要不要重拉。
 **空扫描不动版本号** —— 否则每 2 秒一次的空扫描会让前端一直白刷。
 
+**扫哪些 Agent**
+
+- 文件变动只扫它所属的 Agent;认不出归属的事件一律全扫。距上次全扫满 60 秒后,下一次变动顺带全扫,
+  照顾没有监听的变化(启动后才装的 Agent、别的机器上的 Cursor 用量)。
+- 启动、手动刷新、`save_settings` 改了启用列表或自定义 Agent 时扫全部,后者还会重挂监听。
+  单价、币种、汇率、主题不触发扫描,前端保存后自己重新查询。
+- 扫描分两条通道:要联网的(`uses_network()`,目前只有 Cursor)单独一条,不拖住本地日志。
+- 「文件没变就跳过」都以已有游标或指纹为前提,全量重建时两者已清空,所以每个现存文件都会读到并写出游标。
+
+**读写分开**:查询走 `Store.reader` 只读连接,重建写库期间界面照常能查。查询类命令都是 async + `spawn_blocking`。
+
 ### 4.5 容错
 
 - `crate::lock(&mutex)` 是统一的取锁入口:中毒时 `into_inner()` 拿回内部值,
   不会因为一次 panic 让整条刷新链永久失效。
 - `run_scan` 与单个 Provider 的 `scan()` 都包了 `catch_unwind`,panic 会转成
   `AppError::Msg` 并写日志。
-- `RescanGate` 保证同一时刻只有一个扫描线程,连点托盘只合并成一轮。
+- 每条扫描通道同一时刻只有一轮在跑;`RescanGate` 把连点托盘合并成一轮。
 
 ## 5. Provider 数据源对照表(本机已实测)
 
@@ -625,12 +636,15 @@ plan_family = 2  TOKEN  新套餐 → Credit 月池
 `limits/http.rs` 因此按 **环境变量代理 → 系统代理 → 直连** 依次尝试,
 并且**直连永远保留为最后一档**(代理挂了不该把本来能通的家一起拖死);
 服务器一旦有响应(哪怕 401)就立刻返回,不再换代理重试。
+系统代理的探测结果缓存 5 秒(Windows 上每次要起一个 `reg query`,约 21ms)。
 
 ### 刷新
 
 - `AppState.limits` 是**内存缓存**,不落盘(额度是易失数据,重启重拉即可)。
 - 独立线程按 `settings.refreshSecs`(默认 60)刷新,**不挂在 watcher 的 2 秒 tick 上** ——
   网络 I/O 进热路径会拖慢文件监听,而额度也不需要秒级新鲜度。
+- 不同来源最多 4 家同时查,**同一来源的账号始终一个接一个**:两个账号可能指向同一份登录态,
+  并发会把同一个刷新令牌用两次。
 - 刷新失败**保留上一次成功的数据**并挂上 `error`,不清空缓存。
 - 线程体包 `catch_unwind`,panic 不会把整条后台刷新带停。
 
@@ -646,7 +660,7 @@ UI 会被冻住。耗时还会被三件事放大:
    只设 `.timeout()` 不起作用 —— 所以 `limits/http.rs` 显式设了
    `timeout_connect(5s)`,并用一个"1 秒超时打黑洞地址"的测试把它钉住
    (若默认值生效,该测试会耗掉 30 秒)。
-2. **多账号串行**:耗时相加。
+2. **同一来源的多个账号串行**:耗时相加。
 3. **代理逐档重试**:环境变量代理 → 系统代理 → 直连,再乘一遍。
 
 改成 async 后命令体被 `respond_async` 派到 async 线程池;里面仍是阻塞调用,
