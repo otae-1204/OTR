@@ -213,7 +213,10 @@ pub struct UsageRecord {
   不会因为一次 panic 让整条刷新链永久失效。
 - `run_scan` 与单个 Provider 的 `scan()` 都包了 `catch_unwind`,panic 会转成
   `AppError::Msg` 并写日志。
-- 每条扫描通道同一时刻只有一轮在跑;`RescanGate` 把连点托盘合并成一轮。
+- 每条扫描通道同一时刻只有一轮在跑;界面刷新、托盘、改 Agent 设置都走 `request_scan`,
+  由 `RescanGate` 合并:正在扫时只登记,收尾后补一轮。
+- 升级解析规则触发重建前,先存一份 `radar.db.bak-<时间>`,只留最近 3 份;
+  库里还没有用量的 Agent(首次扫描)不存。
 
 ## 5. Provider 数据源对照表(本机已实测)
 
@@ -358,6 +361,7 @@ kv(k, v)                                               -- state:<agent> / data_v
 src/
 ├── main.tsx / App.tsx           # 主窗口:仪表盘 / 额度 / 设置;无 pages/ 目录
 ├── api/bindings.ts              # 手写的类型与命令封装
+├── hooks/useToday.ts            # 今天的本地日期,跨零点自动更新
 ├── hooks/useUsageData.ts        # summary + agents + settings;事件订阅 + 30s 轮询 + in-flight 去重
 ├── lib/
 │   ├── format.ts  range.ts      # 格式化;日期区间与上一周期对比

@@ -8,7 +8,7 @@ use crate::limits;
 use crate::settings::{LimitAccount, Settings};
 use crate::store::CostBasis;
 use crate::themes;
-use crate::{providers, run_scan, AppState};
+use crate::{providers, request_scan, AppState};
 
 fn err_str<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -288,17 +288,7 @@ fn attach_cursor_names(rows: &mut [SessionUsage]) {
 /// 由它跑完当前轮后在收尾处再跑一次;非全量请求遇到全量请求会升级成全量,而不是各跑一遍。
 #[tauri::command]
 pub fn rescan(app: AppHandle, full: Option<bool>) {
-    // 已经有 worker 时只登记请求:它收尾时会看到 pending > 0 并把这一轮跑掉
-    if !app.state::<AppState>().rescan.request(full.unwrap_or(false)) {
-        return;
-    }
-    let handle = app.clone();
-    std::thread::spawn(move || loop {
-        match handle.state::<AppState>().rescan.next() {
-            crate::RescanStep::Run { full } => run_scan(&handle, full, None),
-            crate::RescanStep::Stop => break,
-        }
-    });
+    request_scan(&app, full.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -569,8 +559,7 @@ pub fn save_settings(app: AppHandle, mut settings: Settings) -> std::result::Res
         return Ok(());
     }
     // 新启用的 Agent 立即补一次扫描,并按新配置重挂文件监听
-    let handle = app.clone();
-    std::thread::spawn(move || run_scan(&handle, false, None));
+    request_scan(&app, false);
     let current = crate::lock(&state.settings).clone();
     if let Some(w) = crate::lock(&state.watcher).as_ref() {
         w.rewatch(crate::watcher::current_targets(&state, &current));

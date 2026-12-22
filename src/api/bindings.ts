@@ -45,6 +45,7 @@ export interface UsageSummary {
 
 /** 任意日期范围(可按 Agent 过滤)的统计;日期格式 "YYYY-MM-DD"(本地) */
 export interface RangeSummary {
+  /** 数据最后一次真正变化的时间,不是查询时间 */
   generatedAt: number;
   from: string;
   to: string;

@@ -304,16 +304,81 @@ fn wants_network_scan(providers: &[Box<dyn AgentProvider>], only: Option<&HashSe
 }
 
 fn start_network_scan(app: &AppHandle, full: bool) {
-    if !app.state::<AppState>().network_scan.request(full) {
+    run_merged(app, full, |state| &state.network_scan, |app, full| {
+        run_lane(app, full, None, Lane::Network)
+    });
+}
+
+/// 用户触发的全部 Agent 扫描(界面刷新、托盘「立即刷新」、改了启用列表)都走这里。
+/// 正在扫时只登记,收尾后补一轮;设置在每轮开头才读,所以刚改的配置一定会被扫到。
+pub fn request_scan(app: &AppHandle, full: bool) {
+    run_merged(app, full, |state| &state.rescan, |app, full| run_scan(app, full, None));
+}
+
+fn run_merged(
+    app: &AppHandle,
+    full: bool,
+    gate: fn(&AppState) -> &RescanGate,
+    run: fn(&AppHandle, bool),
+) {
+    if !gate(&app.state::<AppState>()).request(full) {
         return;
     }
     let app = app.clone();
     std::thread::spawn(move || loop {
-        match app.state::<AppState>().network_scan.next() {
-            RescanStep::Run { full } => run_lane(&app, full, None, Lane::Network),
+        match gate(&app.state::<AppState>()).next() {
+            RescanStep::Run { full } => run(&app, full),
             RescanStep::Stop => break,
         }
     });
+}
+
+/// 返回是否存过(包括存失败的,同一轮不再重试)。
+///
+/// 第一次扫到的 Agent 也会走重建,但它还没有数据可保,存了反而会把升级前那份挤掉。
+/// 不能改看「有没有旧版本号」:v0.1.0 的库有用量却从没记过版本号,照样要保。
+fn snapshot_before_rebuild(store: &Store, dir: &std::path::Path, agent: &str) -> bool {
+    if !store.has_usage(agent) {
+        return false;
+    }
+    let dest = dir.join(format!(
+        // 带毫秒:两条通道可能在同一秒各留一份,重名会写失败
+        "radar.db.bak-{}",
+        chrono::Local::now().format("%Y%m%d%H%M%S%3f")
+    ));
+    match store.snapshot(&dest) {
+        Ok(()) => {
+            eprintln!("[otr] 重建前快照: {}", dest.display());
+            prune_snapshots(dir);
+        }
+        Err(e) => eprintln!("[otr] 快照失败(继续重建): {}", e),
+    }
+    true
+}
+
+/// 重建前快照只留最近几份:每份都是整个库的大小,每次升级解析规则都会多一份
+const KEEP_SNAPSHOTS: usize = 3;
+
+/// 只认自己起的名字(`radar.db.bak-` 加一串数字),用户手动留的备份不碰
+fn prune_snapshots(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| {
+            n.strip_prefix("radar.db.bak-")
+                .is_some_and(|t| t.len() >= 14 && t.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    // 名字就是时间,字典序即先后
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    for name in names.iter().skip(KEEP_SNAPSHOTS) {
+        if let Err(e) = std::fs::remove_file(dir.join(name)) {
+            eprintln!("[otr] 清理旧快照 {name}: {e}");
+        }
+    }
 }
 
 fn run_lane(app: &AppHandle, full: bool, only: Option<&HashSet<String>>, lane: Lane) {
@@ -364,17 +429,8 @@ fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&HashSet<String>>, l
 
         // 版本升级导致的重建:先落一份一致性快照,失败不阻断
         if provider_full && !full && !snapshot_done {
-            snapshot_done = true;
             if let Some(dir) = state.settings_path.parent() {
-                let dest = dir.join(format!(
-                    // 带毫秒:两条通道可能在同一秒各留一份,重名会写失败
-                    "radar.db.bak-{}",
-                    chrono::Local::now().format("%Y%m%d%H%M%S%3f")
-                ));
-                match state.store.snapshot(&dest) {
-                    Ok(()) => eprintln!("[otr] 重建前快照: {}", dest.display()),
-                    Err(e) => eprintln!("[otr] 快照失败(继续重建): {}", e),
-                }
+                snapshot_done = snapshot_before_rebuild(&state.store, dir, p.id());
             }
         }
         let (result, effective_full) =
@@ -530,20 +586,29 @@ fn find_lost_history(
     }
     drop(meta);
 
+    let read = |upto: &HashMap<String, u64>| {
+        scan_isolated(
+            p,
+            &mut ScanCtx {
+                full: true,
+                force_full: false,
+                upto: Some(upto),
+                cursors: &mut HashMap::new(),
+                state: &mut serde_json::Value::Null,
+            },
+        )
+    };
     let mut history = plan.history;
-    history.present = scan_isolated(
-        p,
-        &mut ScanCtx {
-            full: true,
-            force_full: false,
-            upto: Some(&plan.upto),
-            cursors: &mut HashMap::new(),
-            state: &mut serde_json::Value::Null,
-        },
-    )?;
-    history
-        .present
-        .retain(|r| lost_history::counted_before(r, &spans));
+    // 有旧游标的读到游标为止,读出来的都是当时计过的,不能再按时间筛一遍
+    history.present = read(&plan.upto)?;
+    if !plan.unmarked.is_empty() {
+        let replayed = read(&plan.unmarked)?;
+        history.present.extend(
+            replayed
+                .into_iter()
+                .filter(|r| lost_history::counted_before(r, &spans)),
+        );
+    }
     Ok(Some(history))
 }
 
@@ -669,6 +734,71 @@ mod tests {
         assert!(wants_network_scan(&providers, None));
         assert!(wants_network_scan(&providers, Some(&only("slow"))));
         assert!(!wants_network_scan(&providers, Some(&only("fake"))));
+    }
+
+    #[test]
+    fn only_agents_with_usage_are_snapshotted() {
+        let dir = std::env::temp_dir().join(format!("otr-snap-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("radar.db")).unwrap();
+        // 库里从没记过版本号,和 v0.1.0 升上来的一样
+        let used = crate::model::UsageRecord {
+            agent: "old".into(),
+            session_id: Some("s".into()),
+            ts: 1_788_000_000_000,
+            input_tokens: 1,
+            ..Default::default()
+        };
+        store.apply_scan("old", &[used], &[], &[], None).unwrap();
+        let count = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with("radar.db.bak-")
+                })
+                .count()
+        };
+        assert!(!snapshot_before_rebuild(&store, &dir, "just-added"));
+        assert_eq!(count(), 0, "新 Agent 首次扫描不该留快照");
+        assert!(snapshot_before_rebuild(&store, &dir, "old"));
+        assert_eq!(count(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_the_latest_snapshots_are_kept() {
+        let dir = std::env::temp_dir().join(format!("otr-snap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 旧版本的名字到秒,现在到毫秒,混在一起也要按时间排
+        let old = ["20260101000000", "20260102000000", "20260103000000"];
+        let new = ["20260103000000500", "20260104000000000"];
+        let others = ["radar.db", "radar.db.bak-manual", "settings.json"];
+        for name in old.iter().chain(&new).map(|t| format!("radar.db.bak-{t}")) {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        for name in others {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        prune_snapshots(&dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "radar.db",
+                "radar.db.bak-20260103000000",
+                "radar.db.bak-20260103000000500",
+                "radar.db.bak-20260104000000000",
+                "radar.db.bak-manual",
+                "settings.json",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     struct FailingProvider;

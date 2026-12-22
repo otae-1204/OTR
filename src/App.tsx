@@ -6,6 +6,7 @@ import {
   type RangeSummary,
   type Totals,
 } from "./api/bindings";
+import { useToday } from "./hooks/useToday";
 import { useUsageData } from "./hooks/useUsageData";
 import { useTheme } from "./theme/ThemeProvider";
 import { compareVersions, fetchLatestVersion } from "./lib/remote";
@@ -13,6 +14,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   computeRange,
+  daysBefore,
   previousRange,
   PRESET_LABELS,
   rangeSubtitle,
@@ -65,13 +67,12 @@ export default function App() {
   const [preset, setPreset] = useState<RangePreset>("30d");
   /** 扇区点选,含「其他」。只有真实模型名会驱动趋势图和时段图 */
   const [piePick, setPiePick] = useState<string | null>(null);
-  const [customFrom, setCustomFrom] = useState(() =>
-    new Date(Date.now() - 29 * 86400_000).toISOString().slice(0, 10),
-  );
+  const today = useToday();
+  const [customFrom, setCustomFrom] = useState(() => daysBefore(todayStr(), 29));
   const [customTo, setCustomTo] = useState(todayStr);
   const range = useMemo(
-    () => computeRange(preset, customFrom, customTo),
-    [preset, customFrom, customTo],
+    () => computeRange(preset, customFrom, customTo, today),
+    [preset, customFrom, customTo, today],
   );
   const prevWindow = useMemo(
     () => previousRange(preset, range),
@@ -196,6 +197,15 @@ export default function App() {
       active = false;
     };
   }, [view, agentId, prevWindow, enabledKey, refreshKey]);
+
+  /** Agent id → 显示名。自定义 Agent 的名字只有后端知道 */
+  const agentNames = useMemo(
+    () => ({
+      ...AGENT_LABELS,
+      ...Object.fromEntries(agents.map((a) => [a.id, a.displayName || a.id])),
+    }),
+    [agents],
+  );
 
   /** 合并 listAgents 与 byAgentToday;设置里停用的不进主页 */
   const agentCards = useMemo(() => {
@@ -562,6 +572,7 @@ export default function App() {
                 <div className="grid items-stretch gap-3 lg:grid-cols-2">
                   <TrendChart
                     agentId={agentId}
+                    agentNames={agentNames}
                     from={range.from}
                     to={range.to}
                     all={range.all}
@@ -591,6 +602,7 @@ export default function App() {
 
                 <SessionTable
                   agentId={agentId}
+                  agentNames={agentNames}
                   from={sessionRange.from}
                   to={sessionRange.to}
                   refreshKey={refreshKey}

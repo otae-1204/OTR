@@ -178,6 +178,21 @@ check(
   { text: "与昨日持平", title: "对比 2026-09-30 · 金额相同", mark: "持平" },
 );
 
+const presets = (today) =>
+  ["today", "7d", "30d", "month"].map((p) => range.computeRange(p, "", "", today).from);
+check("预设范围跟随传入的今天", presets("2026-03-01"), [
+  "2026-03-01",
+  "2026-02-23",
+  "2026-01-31",
+  "2026-03-01",
+]);
+check("跨到新一天后整体后移", presets("2026-03-02"), [
+  "2026-03-02",
+  "2026-02-24",
+  "2026-02-01",
+  "2026-03-01",
+]);
+
 if (failed > 0) {
   console.error(`${failed} failed`);
   process.exit(1);

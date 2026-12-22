@@ -1,13 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { AGENT_LABELS, api, type SessionUsage } from "../api/bindings";
+import { api, type SessionUsage } from "../api/bindings";
 import { useTheme } from "../theme/ThemeProvider";
 import { fmtCost, fmtDateTime, fmtTokens, fromNow } from "../lib/format";
 import { EmptyState, Skeleton } from "./Skeleton";
 import { ClockIcon } from "./icons";
-
-function agentLabel(id: string): string {
-  return AGENT_LABELS[id] ?? id;
-}
 
 function tokenDetail(s: SessionUsage): string {
   return `输入 ${fmtTokens(s.inputTokens)} · 输出 ${fmtTokens(s.outputTokens)} · 缓存读 ${fmtTokens(s.cacheReadTokens)} · 缓存写 ${fmtTokens(s.cacheWriteTokens)} · ${s.calls} 次请求`;
@@ -34,6 +30,8 @@ function sessionTooltip(s: SessionUsage): string | undefined {
 
 interface SessionTableProps {
   agentId: string | null;
+  /** Agent id → 显示名 */
+  agentNames: Record<string, string>;
   /** null 表示不限(全部时间) */
   from: string | null;
   to: string | null;
@@ -46,6 +44,7 @@ interface SessionTableProps {
 /** 会话明细,随筛选栏的范围与 Agent 联动 */
 export function SessionTable({
   agentId,
+  agentNames,
   from,
   to,
   refreshKey,
@@ -153,7 +152,7 @@ export function SessionTable({
                             className="h-2 w-2 shrink-0 rounded-full"
                             style={{ backgroundColor: agentColor(s.agent) }}
                           />
-                          {agentLabel(s.agent)}
+                          {agentNames[s.agent] ?? s.agent}
                         </span>
                       </td>
                       <td

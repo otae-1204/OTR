@@ -24,6 +24,9 @@ use crate::model::{local_date, UsageRecord};
 use crate::providers::{codex, FileCursor};
 use crate::store::{write_records, SCHEMA, SQL_META_UPSERT};
 
+/// 没有旧游标可依,整份读
+const WHOLE: u64 = u64::MAX;
+
 /// 日志会被外部清理、需要保住历史的三种格式。自定义 Agent 跟随它选的格式。
 #[derive(Clone, Copy, PartialEq)]
 pub enum LogFormat {
@@ -115,7 +118,7 @@ impl LogFormat {
             return (false, Some((path.to_string(), offset)));
         }
         // 自己也有游标就读到游标处;没有就整份读,新写的部分由 `counted_before` 剔掉
-        let limit = before.get(now).map_or(u64::MAX, |c| c.offset);
+        let limit = before.get(now).map_or(WHOLE, |c| c.offset);
         (lost, Some((now.clone(), limit)))
     }
 }
@@ -152,6 +155,8 @@ pub struct Plan {
     pub lost: Vec<String>,
     /// 为了算 `present` 要重读的文件 → 读到哪个字节
     pub upto: HashMap<String, u64>,
+    /// 同样要重读、但没有旧游标的文件:整份读,再用 `counted_before` 按时间剔掉新用量
+    pub unmarked: HashMap<String, u64>,
     pub history: LostHistory,
 }
 
@@ -229,9 +234,11 @@ pub fn plan(
             *slot = (*slot).max(limit);
         }
     }
+    let (unmarked, upto) = upto.into_iter().partition(|(_, limit)| *limit == WHOLE);
     Some(Plan {
         lost,
         upto,
+        unmarked,
         history,
     })
 }
@@ -721,6 +728,24 @@ mod tests {
         assert_eq!(b.total(), 1005);
         b.scan(true);
         assert_eq!(b.total(), 1005);
+    }
+
+    /// 被删会话里的消息在另一个会话里还有一份副本。副本晚于那个会话上次活跃的时间,
+    /// 但它在旧游标之内,必须算作现存日志的贡献,否则这一天会把它算两遍
+    #[test]
+    fn claude_copy_kept_in_another_session_is_not_counted_twice() {
+        let b = Bench::new("claude-code");
+        let copied = claude("a", &at(DAY1, 5), 100);
+        b.append("p/s1.jsonl", &[copied.clone(), claude("x", &at(DAY1, 6), 1000)]);
+        b.scan(false);
+        b.append("p/s2.jsonl", &[claude("b", &at(DAY1, 1), 12), copied]);
+        b.scan(false);
+        assert_eq!((b.day(DAY1), b.session("s2")), (1112, 12));
+        b.remove("p/s1.jsonl");
+        for _ in 0..2 {
+            b.scan(true);
+            assert_eq!(b.day(DAY1), 1112);
+        }
     }
 
     // ---- Codex ----

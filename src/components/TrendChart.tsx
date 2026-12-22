@@ -11,7 +11,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { AGENT_LABELS, api, type DailyUsage } from "../api/bindings";
+import { api, type DailyUsage } from "../api/bindings";
 import { useTheme } from "../theme/ThemeProvider";
 import { fmtTokens } from "../lib/format";
 import { alignPreviousBucket, type PreviousRange } from "../lib/range";
@@ -28,10 +28,6 @@ const MODEL_KEY = "__model";
 const PREV_KEY = "__prev";
 
 type PivotRow = Record<string, string | number | null>;
-
-function agentLabel(id: string): string {
-  return AGENT_LABELS[id] ?? id;
-}
 
 function formatPrevBucket(
   bucket: string,
@@ -201,6 +197,8 @@ function bucketsFor(g: Granularity, from: string, to: string): string[] {
 
 interface TrendChartProps {
   agentId: string | null;
+  /** Agent id → 显示名 */
+  agentNames: Record<string, string>;
   from: string;
   to: string;
   /** 全部时间:轴从该筛选下最早记录起,刻度按「最早记录 → 现在」自适应 */
@@ -220,6 +218,7 @@ interface TrendChartProps {
  *  选「全部」时 X 轴从该筛选最早记录拉到今天 */
 export function TrendChart({
   agentId,
+  agentNames,
   from,
   to,
   all = false,
@@ -422,7 +421,7 @@ export function TrendChart({
     return agentColor(id);
   };
   const seriesName = (id: string) =>
-    id === MODEL_KEY ? (model ?? "") : modelSplit ? id : agentLabel(id);
+    id === MODEL_KEY ? (model ?? "") : modelSplit ? id : (agentNames[id] ?? id);
 
   const axisStartDay = axisFrom.slice(0, 10);
   const crossYear = axisStartDay.slice(0, 4) !== to.slice(0, 4);

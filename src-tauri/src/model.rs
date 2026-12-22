@@ -217,6 +217,7 @@ pub struct UsageSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RangeSummary {
+    /// 同 `UsageSummary::generated_at`:数据最后一次变化的时间,不是查询时间
     pub generated_at: i64,
     pub from: String,
     pub to: String,

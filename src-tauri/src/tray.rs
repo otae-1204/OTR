@@ -2,7 +2,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-use crate::{run_scan, themes, AppState};
+use crate::{request_scan, themes, AppState};
 
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开主窗口", true, None::<&str>)?;
@@ -18,10 +18,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main(app),
-            "rescan" => {
-                let handle = app.clone();
-                std::thread::spawn(move || run_scan(&handle, false, None));
-            }
+            "rescan" => request_scan(app, false),
             "reset-theme" => reset_theme_to_default(app),
             "quit" => app.exit(0),
             _ => {}

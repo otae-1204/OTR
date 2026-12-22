@@ -1784,15 +1784,16 @@ mod tests {
         super::scan_projcache(&mut st, &mut second, &root).unwrap();
         assert!(second.is_empty(), "文件没变时不该产出新记录: {second:?}");
 
-        // 内容变了(大小也变) → 指纹失效,必须重新解析并产出增量
+        // 内容变了 → 指纹失效,必须重新解析并产出增量。多写一位数让大小也变:
+        // 两次写入可能落在同一时间刻度,只靠修改时间分不出来
         let mut bumped = projcache_record(created, created + 2000, "m");
         bumped["record"]["rows"]["costUsage"]["val"]["byModel"]["m"]["input"] =
-            serde_json::json!(300);
+            serde_json::json!(1000);
         fs::write(&path, serde_json::to_string(&bumped).unwrap()).unwrap();
         let mut third = Vec::new();
         super::scan_projcache(&mut st, &mut third, &root).unwrap();
         assert_eq!(third.len(), 1, "文件改动后必须重新解析: {third:?}");
-        assert_eq!(third[0].input_tokens, 200, "增量应为 300-100");
+        assert_eq!(third[0].input_tokens, 900, "增量应为 1000-100");
 
         // 文件消失后指纹要跟着清掉,缓存不会无限增长
         fs::remove_file(&path).unwrap();

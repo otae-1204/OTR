@@ -110,6 +110,11 @@ impl PeakShares {
 ///
 /// 节假日不建模:官方口径排除法定节假日,但影响 <1%,而且需要一张会过期的日历。
 pub fn is_peak_hour(date: &str, hour: i64) -> bool {
+    is_peak_hour_in(&chrono::Local, date, hour)
+}
+
+/// `local`:date 和 hour 是哪个时区的墙上时间
+fn is_peak_hour_in(local: &impl chrono::TimeZone, date: &str, hour: i64) -> bool {
     use chrono::{Datelike, FixedOffset, NaiveDate, Timelike, Weekday};
     let Ok(naive) = NaiveDate::parse_from_str(date, "%Y-%m-%d") else {
         return false;
@@ -119,7 +124,7 @@ pub fn is_peak_hour(date: &str, hour: i64) -> bool {
     };
     // 库里是**本地**墙上时间:先按本地时区落到一个瞬时,再换算到北京时间。
     // 直接拼北京时间会在别的时区算错日期边界(跨日的小时会被归到错误的星期)。
-    let Some(local) = naive_time.and_local_timezone(chrono::Local).single() else {
+    let Some(local) = naive_time.and_local_timezone(local.clone()).single() else {
         return false;
     };
     let beijing = local.with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap());
@@ -137,20 +142,28 @@ mod tests {
     #[test]
     fn peak_hours_are_beijing_weekday_morning_and_afternoon() {
         // 2026-09-21 是周一
-        for h in [9, 10, 11, 14, 15, 16, 17] {
-            assert!(is_peak_hour("2026-09-21", h), "{h} 点应当是高峰");
-        }
-        for h in [0, 8, 12, 13, 18, 19, 23] {
-            assert!(!is_peak_hour("2026-09-21", h), "{h} 点不该是高峰");
-        }
+        let hours = |offset: i32, date: &str| -> Vec<i64> {
+            (0..24)
+                .filter(|h| is_peak_hour_in(&zone(offset), date, *h))
+                .collect()
+        };
+        assert_eq!(hours(8, "2026-09-21"), [9, 10, 11, 14, 15, 16, 17]);
+        assert_eq!(hours(9, "2026-09-21"), [10, 11, 12, 15, 16, 17, 18]);
+        assert_eq!(hours(0, "2026-09-21"), [1, 2, 3, 6, 7, 8, 9]);
+        // 纽约的周日晚上已经是北京周一上午
+        assert_eq!(hours(-4, "2026-09-20"), [21, 22, 23]);
+    }
+
+    fn zone(hours: i32) -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(hours * 3600).unwrap()
     }
 
     #[test]
     fn weekends_have_no_peak() {
         // 2026-09-19 周六、09-20 周日
         for h in [9, 10, 14, 15] {
-            assert!(!is_peak_hour("2026-09-19", h));
-            assert!(!is_peak_hour("2026-09-20", h));
+            assert!(!is_peak_hour_in(&zone(8), "2026-09-19", h));
+            assert!(!is_peak_hour_in(&zone(8), "2026-09-20", h));
         }
     }
 
@@ -158,7 +171,7 @@ mod tests {
     fn malformed_dates_are_off_peak() {
         assert!(!is_peak_hour("", 10));
         assert!(!is_peak_hour("not-a-date", 10));
-        assert!(!is_peak_hour("2026-09-21", 99), "越界小时按 23 处理,不是高峰");
+        assert!(!is_peak_hour_in(&zone(8), "2026-09-21", 99), "越界小时按 23 处理,不是高峰");
     }
 
     /// 加权合并:3/4 的量在高峰 → 占比 0.75

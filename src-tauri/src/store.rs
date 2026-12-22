@@ -408,6 +408,19 @@ impl Store {
         Ok(())
     }
 
+    /// 库里有没有这个 Agent 的用量。有的记录只进会话表(`skip_daily`),两张表都要看。
+    /// 查不出来按有算:宁可多存一份快照。
+    pub fn has_usage(&self, agent: &str) -> bool {
+        self.reader()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_daily WHERE agent=?1)
+                     OR EXISTS(SELECT 1 FROM usage_session_models WHERE agent=?1)",
+                params![agent],
+                |row| row.get(0),
+            )
+            .unwrap_or(true)
+    }
+
     pub fn wipe_agent(&self, agent: &str) -> Result<()> {
         let conn = self.conn();
         conn.execute("DELETE FROM usage_daily WHERE agent=?1", params![agent])?;
@@ -709,14 +722,18 @@ impl Store {
         }
 
         Ok(UsageSummary {
-            // 数据最后一次真正变化的时间(不是查询时间):StatCard 的"更新于"因此反映
-            // 数据新鲜度,而不是"刚刚查过一次"
-            generated_at: Self::kv_i64(&conn, "data_updated_ms")
-                .filter(|v| *v > 0)
-                .unwrap_or_else(now_ms),
+            generated_at: Self::data_updated_ms(&conn),
             data_version: Self::kv_i64(&conn, "data_version").unwrap_or(0),
             by_agent_today: by_agent,
         })
+    }
+
+    /// 数据最后一次真正变化的时间,不是查询时间。大卡的「更新于」显示的就是它。
+    /// 还没写过任何用量时用当前时间。
+    fn data_updated_ms(conn: &Connection) -> i64 {
+        Self::kv_i64(conn, "data_updated_ms")
+            .filter(|v| *v > 0)
+            .unwrap_or_else(now_ms)
     }
 
     fn kv_i64(conn: &Connection, key: &str) -> Option<i64> {
@@ -834,7 +851,7 @@ impl Store {
         };
 
         Ok(RangeSummary {
-            generated_at: now_ms(),
+            generated_at: Self::data_updated_ms(&conn),
             from: from.into(),
             to: to.into(),
             agent: agent.map(Into::into),
@@ -1794,6 +1811,16 @@ mod tests {
         );
         assert!(a > 1_700_000_000_000, "应当是毫秒时间戳: {a}");
 
+        // 大卡的「更新于」取自范围统计,两处必须是同一个时间
+        store.set_kv("data_updated_ms", "1700000000000").unwrap();
+        let (none, cur) = (HashMap::new(), HashMap::new());
+        let basis = CostBasis::new(&none, 7.0, &cur);
+        let range = store
+            .range_summary(None, "2000-01-01", "2100-01-01", &basis, None, None)
+            .unwrap();
+        assert_eq!(range.generated_at, 1_700_000_000_000);
+        assert_eq!(store.summary().unwrap().generated_at, 1_700_000_000_000);
+
         let _ = std::fs::remove_file(path);
     }
 
@@ -1859,35 +1886,35 @@ mod tests {
     fn peak_shares_come_from_the_hourly_table() {
         let path = temp_db();
         let store = Store::open(&path).unwrap();
-        let mut peak_hour = record();
-        peak_hour.bucket_date = Some("2026-09-21".into()); // 周一
-        peak_hour.bucket_hour = Some(10); // 高峰
-        peak_hour.skip_daily = true;
-        peak_hour.input_tokens = 30;
-        let mut off_hour = record();
-        off_hour.bucket_date = Some("2026-09-21".into());
-        off_hour.bucket_hour = Some(20); // 平价
-        off_hour.skip_daily = true;
-        off_hour.input_tokens = 10;
-        apply(&store, &[peak_hour, off_hour]);
+        // 高峰按北京时间定,库里存本地时间:用例从北京时间换算过来,在哪个时区跑都一样
+        let used_at = |beijing: &str, input: u64| {
+            let ts = chrono::DateTime::parse_from_rfc3339(&format!("{beijing}:00:00+08:00"))
+                .unwrap()
+                .timestamp_millis();
+            let mut r = record();
+            r.bucket_date = Some(crate::model::local_date(ts));
+            r.bucket_hour = Some(crate::model::local_hour(ts));
+            r.skip_daily = true;
+            r.input_tokens = input;
+            r
+        };
+        // 周一的高峰和平价时段
+        apply(&store, &[used_at("2026-09-21T10", 30), used_at("2026-09-21T20", 10)]);
 
         let shares = store
-            .peak_shares(Some("dsh"), "2026-09-21", "2026-09-21", &peak_priced("m"))
+            .peak_shares(Some("dsh"), "2026-09-20", "2026-09-22", &peak_priced("m"))
             .unwrap();
-        let got = shares.get("2026-09-21", "m", "p");
+        let got = shares.model_share("m");
         assert!((got.input - 0.75).abs() < 1e-9, "30/40 在高峰: {got:?}");
 
         // 周末整天都是平价
-        let mut weekend = record();
-        weekend.bucket_date = Some("2026-09-19".into()); // 周六
-        weekend.bucket_hour = Some(10);
-        weekend.skip_daily = true;
-        weekend.input_tokens = 5;
+        let weekend = used_at("2026-09-19T10", 5); // 周六
+        let day = weekend.bucket_date.clone().unwrap();
         apply(&store, &[weekend]);
         let shares = store
-            .peak_shares(Some("dsh"), "2026-09-19", "2026-09-19", &peak_priced("m"))
+            .peak_shares(Some("dsh"), &day, &day, &peak_priced("m"))
             .unwrap();
-        assert_eq!(shares.get("2026-09-19", "m", "p").input, 0.0);
+        assert_eq!(shares.get(&day, "m", "p").input, 0.0);
         let _ = std::fs::remove_file(path);
     }
 

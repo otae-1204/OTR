@@ -23,24 +23,25 @@ export function todayStr(): string {
   return dayjs().format("YYYY-MM-DD");
 }
 
+/** `date` 往前 n 天。只在本地日期上加减,不经过 UTC */
+export function daysBefore(date: string, n: number): string {
+  return dayjs(date).subtract(n, "day").format("YYYY-MM-DD");
+}
+
 export function computeRange(
   preset: RangePreset,
   customFrom: string,
   customTo: string,
+  today: string,
 ): DateRange {
-  const today = todayStr();
   switch (preset) {
     case "today":
       return { from: today, to: today, all: false };
     case "7d":
-      return {
-        from: dayjs().subtract(6, "day").format("YYYY-MM-DD"),
-        to: today,
-        all: false,
-      };
+      return { from: daysBefore(today, 6), to: today, all: false };
     case "month":
       return {
-        from: dayjs().startOf("month").format("YYYY-MM-DD"),
+        from: dayjs(today).startOf("month").format("YYYY-MM-DD"),
         to: today,
         all: false,
       };
@@ -48,17 +49,13 @@ export function computeRange(
       return { from: "2000-01-01", to: today, all: true };
     case "custom":
       return {
-        from: customFrom || dayjs().subtract(29, "day").format("YYYY-MM-DD"),
+        from: customFrom || daysBefore(today, 29),
         to: customTo || today,
         all: false,
       };
     case "30d":
     default:
-      return {
-        from: dayjs().subtract(29, "day").format("YYYY-MM-DD"),
-        to: today,
-        all: false,
-      };
+      return { from: daysBefore(today, 29), to: today, all: false };
   }
 }
 
