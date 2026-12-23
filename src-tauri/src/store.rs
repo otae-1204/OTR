@@ -1438,11 +1438,14 @@ mod tests {
     }
 
     fn temp_db() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("otr-store-{suffix}.db"))
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("otr-store-{}-{suffix}-{n}.db", std::process::id()))
     }
 
     fn record() -> UsageRecord {

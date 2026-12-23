@@ -981,11 +981,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_path(ext: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("otr-dsh-{suffix}.{ext}"))
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("otr-dsh-{}-{suffix}-{n}.{ext}", std::process::id()))
     }
 
     /// 造一份会话日志正文;(turn, step, input, output) 四元组各产生一条用量事件
