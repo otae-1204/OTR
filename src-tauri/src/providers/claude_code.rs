@@ -439,13 +439,14 @@ fn note_duplicate(
     });
 }
 
-/// 目录名是路径的编码形式("C--Users-otae" -> "C:\Users\otae");含连字符的真实路径无法无损还原,尽力而为
+/// 目录名是路径的编码形式("C--Users-otae" -> "C:\Users\otae","-Users-otae" -> "/Users/otae");
+/// 含连字符的真实路径无法无损还原,尽力而为
 fn decode_project(encoded: &str) -> String {
     let b = encoded.as_bytes();
-    if b.len() > 2 && b[1] == b'-' && b[2] == b'-' {
+    if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b'-' && b[2] == b'-' {
         format!("{}:\\{}", &encoded[..1], encoded[3..].replace('-', "\\"))
     } else {
-        encoded.replace('-', "\\")
+        encoded.replace('-', "/")
     }
 }
 
@@ -483,6 +484,12 @@ mod tests {
             cursors,
             state,
         }
+    }
+
+    #[test]
+    fn project_dirs_decode_to_the_path_style_they_came_from() {
+        assert_eq!(decode_project("C--Users-otae"), r"C:\Users\otae");
+        assert_eq!(decode_project("-Users-otae-app"), "/Users/otae/app");
     }
 
     #[test]

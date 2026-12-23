@@ -238,6 +238,8 @@ export const DEFAULT_LIMIT_PROVIDERS = [
 export interface Settings {
   enabledAgents: string[];
   startMinimized: boolean;
+  /** 关闭主窗口时收进托盘;false = 退出程序 */
+  closeToTray: boolean;
   /**
    * 生效的深浅模式:"dark" | "light"(历史字段名,含义是模式而不是主题)。
    * 选中单模式主题时它跟着变;用户的选择记在 preferredMode。
@@ -292,11 +294,19 @@ export interface UpdateInfo {
   canInstall: boolean;
   /** 上一次更新没装成的原因 */
   lastError: string | null;
+  /** 新版本的更新说明(Markdown)。没有新版本,或者这次没拿到,都是 null */
+  notes: string | null;
 }
 
 export type UpdateProgress =
   | { stage: "downloading"; downloaded: number; total: number }
   | { stage: "installing" };
+
+/** 托盘弹窗的两种内容:左键的小卡片、右键的菜单 */
+export type TrayMode = "card" | "menu";
+
+/** 托盘弹窗上的动作。除了 hide,都会先收起弹窗 */
+export type TrayAction = "hide" | "showMain" | "dashboard" | "limits" | "resetTheme" | "quit";
 
 export const api = {
   /** 首屏就绪,显示主窗口。只有启动后第一次有效;设了启动最小化则什么都不做 */
@@ -390,4 +400,8 @@ export const api = {
   /** 成功后程序会自己重启;进度走 `update://progress` */
   installUpdate: () => invoke<void>("install_update"),
   openReleases: () => invoke<void>("open_releases"),
+  /** 告诉后端内容换好了、有多高 */
+  trayPopoverFit: (mode: TrayMode, height: number) =>
+    invoke<void>("tray_popover_fit", { mode, height }),
+  trayPopoverAct: (action: TrayAction) => invoke<void>("tray_popover_act", { action }),
 };

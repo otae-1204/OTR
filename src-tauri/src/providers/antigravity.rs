@@ -428,12 +428,14 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
 fn enc_varint(field: u64, value: u64) -> Vec<u8> {
     let mut out = encode_varint((field << 3) | 0);
     out.extend(encode_varint(value));
     out
 }
 
+#[cfg(test)]
 fn enc_len(field: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = encode_varint((field << 3) | 2);
     out.extend(encode_varint(payload.len() as u64));
@@ -441,10 +443,12 @@ fn enc_len(field: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn enc_string(field: u64, text: &str) -> Vec<u8> {
     enc_len(field, text.as_bytes())
 }
 
+#[cfg(test)]
 fn encode_varint(mut value: u64) -> Vec<u8> {
     let mut out = Vec::new();
     loop {

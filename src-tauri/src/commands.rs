@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use base64::Engine;
 
 use crate::model::{
@@ -561,10 +561,14 @@ pub fn save_settings(app: AppHandle, mut settings: Settings) -> std::result::Res
         changed
     };
     crate::match_window_background(&app);
+    // 小卡片一直开着、只是藏起来,主题和币种要主动告诉它
+    let _ = app.emit_to(crate::popover::LABEL, "settings://changed", ());
     // 单价、币种、主题不影响用量数据,前端保存后会自己重新查询,不用陪跑一轮扫描
     if !agents_changed {
         return Ok(());
     }
+    // 今日总量只算启用的 Agent;停用时扫描不会写入新数据,等不到它来更新
+    crate::tray::update_today(&app);
     // 新启用的 Agent 立即补一次扫描,并按新配置重挂文件监听
     request_scan(&app, false);
     let current = crate::lock(&state.settings).clone();

@@ -18,6 +18,9 @@ use serde_json::Value;
 
 use super::{Balance, ProviderLimits, QuotaWindow};
 
+/// 浏览器打开开发者工具的快捷键,用在提示文案里
+const DEVTOOLS_KEY: &str = if cfg!(target_os = "macos") { "⌘⌥I" } else { "F12" };
+
 pub const ACCOUNTS_URL: &str = "https://api.stepfun.com/v1/accounts";
 
 /// 控制台 RPC 的基址。
@@ -209,11 +212,10 @@ pub fn check_credential(raw: &str) -> std::result::Result<(), String> {
                 )
             }
         }
-        None => Err(
-            "凭据里没找到 Oasis-Token。请在控制台 F12 → Network 里右键任一请求 →\
+        None => Err(format!(
+            "凭据里没找到 Oasis-Token。请在控制台 {DEVTOOLS_KEY} → Network 里右键任一请求 →\
              Copy as cURL,把整段粘进来(含 Cookie 头即可)"
-                .into(),
-        ),
+        )),
     }
 }
 
@@ -604,7 +606,7 @@ pub fn fetch_plan_with_credential(credential_name: &str) -> ProviderLimits {
             "stepfun",
             &format!(
                 "订阅额度需要控制台凭据:浏览器登录 platform.stepfun.com,\
-                 F12 → Network 里右键任一请求 → Copy as cURL,把整段粘到\
+                 {DEVTOOLS_KEY} → Network 里右键任一请求 → Copy as cURL,把整段粘到\
                  {where_to}(整段含刷新令牌,能自动续期)。\
                  (逆向接口,官方可能变更;失败只影响这一张卡)"
             ),

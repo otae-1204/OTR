@@ -382,10 +382,6 @@ fn resolve_sec_token(cookie: &str, region: &Console) -> std::result::Result<Stri
     Err("没有从控制台页面读到 sec_token。请重新登录 Coding Plan 页,从网络面板复制完整请求头 Cookie,不要用 document.cookie。".into())
 }
 
-fn console_form(region: &Console, sec_token: &str, anonymous: Option<&str>) -> String {
-    console_form_api(region, sec_token, anonymous, ACTION)
-}
-
 fn console_form_api(
     region: &Console,
     sec_token: &str,
@@ -1184,7 +1180,7 @@ mod tests {
 
     #[test]
     fn console_form_carries_commodity_and_token() {
-        let body = console_form(&CN_CONSOLE, "sec/tok", Some("anon"));
+        let body = console_form_api(&CN_CONSOLE, "sec/tok", Some("anon"), ACTION);
         assert!(body.contains("sec_token=sec%2Ftok"), "{body}");
         assert!(body.contains("sfm_codingplan_public_cn"), "{body}");
         assert!(body.starts_with("product=sfm_bailian&action=BroadScopeAspnGateway"), "{body}");

@@ -151,6 +151,7 @@ fn decrypt_blob(blob: &[u8], user_dir: &Path) -> Option<Vec<u8>> {
 }
 
 /// `v10` + 12 字节 nonce + 密文(含 16 字节 GCM tag)
+#[cfg(any(test, windows))]
 fn decrypt_windows_v10(blob: &[u8], key: &[u8; 32]) -> Option<Vec<u8>> {
     use aes_gcm::aead::Aead;
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};

@@ -1,11 +1,46 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { api } from "../../api/bindings";
 import type { UpdateHook } from "../../hooks/useUpdate";
-import { RefreshIcon } from "../icons";
+import { ChangelogDialog } from "../ChangelogDialog";
+import { ChevronDownIcon, RefreshIcon } from "../icons";
+import { ReleaseNotes } from "../ReleaseNotes";
 
 const MB = 1024 * 1024;
 
-/** 「版本与缓存」的第一行:当前版本、检测更新、更新进度 */
+const LINK =
+  "px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground hover:underline";
+
+/** 新版本的说明,默认展开 */
+function NewVersionNotes({ version, notes }: { version: string; notes: string }) {
+  const [open, setOpen] = useState(true);
+  // 正文第一行是「## OTR vX.Y.Z」,和这里的标题重复
+  const [first, ...rest] = notes.split("\n");
+  const text = first.startsWith("#") && first.includes(version) ? rest.join("\n") : notes;
+  return (
+    <div className="mt-3 overflow-hidden rounded-lg border border-border/60 bg-background">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs font-semibold transition-colors hover:bg-overlay/5"
+      >
+        v{version} 更新说明
+        <ChevronDownIcon
+          className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform ${
+            open ? "" : "-rotate-90"
+          }`}
+        />
+      </button>
+      {open ? (
+        <div className="scroll-thin max-h-56 overflow-y-auto border-t border-border/40 px-3 py-2.5">
+          <ReleaseNotes text={text} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** 「版本与缓存」的第一行:当前版本、检测更新、更新进度、更新说明 */
 export function UpdateRow({
   appVersion,
   update,
@@ -16,6 +51,8 @@ export function UpdateRow({
   const { info, checking, progress, error } = update;
   const [checked, setChecked] = useState(false);
   const [openErr, setOpenErr] = useState<string | null>(null);
+  const [showLog, setShowLog] = useState(false);
+  const closeLog = useCallback(() => setShowLog(false), []);
   const available = info?.hasUpdate ? info : null;
   const downloading = progress?.stage === "downloading" ? progress : null;
   const percent = downloading?.total
@@ -52,14 +89,13 @@ export function UpdateRow({
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-2">
+          <button type="button" onClick={() => setShowLog(true)} className={LINK}>
+            更新日志
+          </button>
           {progress ? null : (
             <>
               {available?.canInstall || (error && !available) ? (
-                <button
-                  type="button"
-                  onClick={openReleases}
-                  className="px-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground hover:underline"
-                >
+                <button type="button" onClick={openReleases} className={LINK}>
                   前往 Releases
                 </button>
               ) : null}
@@ -124,6 +160,10 @@ export function UpdateRow({
           ) : null}
         </div>
       ) : null}
+      {available?.notes ? (
+        <NewVersionNotes version={available.latestVersion} notes={available.notes} />
+      ) : null}
+      {showLog ? <ChangelogDialog onClose={closeLog} /> : null}
     </div>
   );
 }

@@ -316,16 +316,38 @@ fn pid_alive(pid: u32) -> bool {
             ok != 0 && code == STILL_ACTIVE as u32
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = pid;
-        true
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const ESRCH: i32 = 3;
+        // 负数在 kill 里指一整个进程组,不能让超范围的值变成负数
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        // 信号 0 只检查进程在不在。没有权限也会失败,但说明进程还在
+        let found = unsafe { kill(pid, 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exited_process_is_not_alive() {
+        assert!(pid_alive(std::process::id()));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!pid_alive(pid));
+    }
 
     #[test]
     fn summary_becomes_paired_pools() {

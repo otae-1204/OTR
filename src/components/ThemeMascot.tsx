@@ -19,6 +19,8 @@ export function ThemeMascot() {
         draggable={false}
         className="h-full w-full select-none object-cover object-[70%_center]"
       />
+      {/* 立绘是夜景,浅色模式下要提亮,直接压在上面的深色文字才看得清 */}
+      {theme.mode === "light" ? <div className="absolute inset-0 bg-background/80" /> : null}
     </div>
   );
 }

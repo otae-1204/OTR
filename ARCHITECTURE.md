@@ -318,7 +318,8 @@ src-tauri/
 │   ├── paths.rs               # 各 Agent 数据目录探测
 │   ├── pricing.rs             # DeepSeek curated 定价表 + 一次性迁移
 │   ├── peak.rs                # 峰谷时段判定 + 按桶的峰值占比
-│   ├── tray.rs                # 托盘图标 / tooltip / 菜单
+│   ├── tray.rs                # 托盘图标 / tooltip / 右键菜单
+│   ├── popover.rs             # 托盘弹窗(左键小卡片、Windows 右键菜单):窗口、位置、开关
 │   ├── watcher.rs             # notify + 2 秒防抖 → run_scan
 │   ├── updater.rs             # 应用内更新:检测、下载校验、换程序、重启
 │   ├── error.rs               # AppError / Result
@@ -372,7 +373,8 @@ src/
 ├── lib/
 │   ├── format.ts  range.ts      # 格式化;日期区间与上一周期对比
 │   ├── remote.ts                # 实时汇率
-│   └── limitsLayout.ts          # 额度卡拖拽排布(localStorage,不进 settings.json)
+│   ├── limitsLayout.ts          # 额度卡拖拽排布(localStorage,不进 settings.json)
+│   └── limitsView.ts            # 额度页与托盘小卡片共用的配色、倒计时、排序
 ├── theme/                       # 主题接口(见 docs/theme_interface.md)
 │   ├── builtin.ts               # 内置 otr + 蓝色大肥鱼(清单来自 examples/themes/blue-whale.json)
 │   └── art/                     # 蓝色大肥鱼立绘
@@ -381,11 +383,11 @@ src/
     ModelPie.tsx  SessionTable.tsx  Settings.tsx  Limits.tsx
     WindowControls.tsx             # Windows 无边框标题栏按钮
     SelectMenu.tsx                 # 自绘下拉
+    ChangelogDialog.tsx            # 更新日志弹窗,内容是打包进来的 CHANGELOG.md
+    ReleaseNotes.tsx               # 更新说明的渲染(标题 / 列表 / 粗体 / 行内代码)
     ThemeMascot.tsx  CookieGuide.tsx
     AgentIcon.tsx  icons.tsx  Skeleton.tsx
 ```
-
-> 没有 `TrayPopup.tsx` / `useTrayPopup`。托盘只有 tooltip 与菜单,不做弹窗。
 
 **窗口。** Windows 关掉系统标题栏,按钮在 `WindowControls.tsx`。macOS 用
 `tauri.macos.conf.json` 的 overlay 标题栏,保留系统红绿灯。拖窗口时避开按钮、链接和输入框。
@@ -404,7 +406,8 @@ src/
 **图标。** 知名品牌用官方 path 或位图。Grok 用 xAI 的 Logomark,深浅色各一张
 (`src/assets/agents/grok-logomark-*.svg`),按当前主题切换,不改图形。
 
-托盘:tooltip 常显「今日 X tokens」。菜单是打开主窗口、立即刷新、恢复默认主题、退出。
+托盘:tooltip 常显「今日 X tokens」。左键弹小卡片。右键菜单是打开主窗口、立即刷新、恢复默认主题、退出;
+Windows 上自己画,页面没反应时退回系统菜单,macOS 和 Linux 一直用系统菜单。
 恢复默认主题只把 `themeId` 设回 `otr`、生效模式设回偏好,其余设置不动。
 
 ## 8. Tauri API 面

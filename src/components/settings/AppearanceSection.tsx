@@ -266,6 +266,36 @@ export function AppearanceSection({
             ariaLabel="启动时最小化到托盘"
           />
         </div>
+
+        <div className="flex items-center justify-between border-t border-border/40 px-4 py-3">
+          <div className="text-sm font-medium">关闭主窗口时</div>
+          <div data-theme-part="segmented" className="flex items-center gap-1 rounded-xl bg-muted p-1">
+            {[
+              { toTray: false, label: "直接退出" },
+              { toTray: true, label: "最小化到托盘" },
+            ].map(({ toTray, label }) => {
+              const selected = (settings?.closeToTray ?? false) === toTray;
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => settings && void save({ ...settings, closeToTray: toTray })}
+                  disabled={!settings}
+                  data-theme-part="segmented-button"
+                  data-theme-state={selected ? "selected" : undefined}
+                  className={`flex h-7 items-center rounded-lg px-2.5 text-xs font-medium transition-[color,background-color,box-shadow] duration-200 disabled:cursor-not-allowed disabled:opacity-40 ${
+                    selected
+                      ? "bg-background shadow-sm text-foreground"
+                      : "text-muted-foreground hover:bg-overlay/5"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
       </SectionCard>
 
       <SectionCard

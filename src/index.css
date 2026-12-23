@@ -141,6 +141,12 @@ body {
   background-color: hsl(var(--background));
 }
 
+/* 托盘弹窗是透明窗口,圆角外面不能有底色(见 TrayPopover.tsx) */
+[data-floating],
+[data-floating] body {
+  background-color: transparent;
+}
+
 body {
   font-family: var(--font-sans);
 }

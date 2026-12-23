@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -58,6 +60,29 @@ impl AgentProvider for PiProvider {
     }
 }
 
+/// 会话文件第一行是 `{type:"session", cwd, ...}`。目录名把分隔符和连字符都写成 `-`,
+/// 还原不准,所以优先用这里的原路径。
+fn session_cwd(path: &Path) -> Option<String> {
+    let mut first = String::new();
+    BufReader::new(File::open(path).ok()?)
+        .read_line(&mut first)
+        .ok()?;
+    let head: Value = serde_json::from_str(&first).ok()?;
+    let cwd = head.get("cwd")?.as_str()?;
+    (!cwd.is_empty()).then(|| cwd.to_string())
+}
+
+/// 目录名形如 "--C--Code-app--" 或 "--Users-otae-app--",尽力还原成路径
+fn decode_project(dir: &str) -> String {
+    let trimmed = dir.trim_matches('-');
+    match trimmed.split_once("--") {
+        Some((drive, rest)) if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() => {
+            format!("{drive}:\\{}", rest.replace("--", "\\"))
+        }
+        _ => format!("/{}", trimmed.replace('-', "/")),
+    }
+}
+
 /// Pi(badlogic/pi-mono)会话:<编码cwd>/<时间戳>_<uuid>.jsonl,
 /// 每行 {type:"message", id, timestamp, message:{model, provider, usage:{input, output,
 /// cacheRead, cacheWrite, cost:{total}}}};usage.input 为未缓存输入,自带美元成本
@@ -76,19 +101,10 @@ fn scan_file(path: &Path, ctx: &mut ScanCtx, out: &mut Vec<UsageRecord>) -> Resu
         .file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string());
-    // 目录名形如 "--C--Code-qqbot-bot-entari--":首段是盘符,其余按 -- 分隔尽力反解
-    let project = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(|dir| {
-            let trimmed = dir.trim_matches('-');
-            let parts: Vec<&str> = trimmed.split("--").collect();
-            match parts.as_slice() {
-                [drive, rest @ ..] => format!("{}:\\{}", drive, rest.join("\\")),
-                _ => trimmed.to_string(),
-            }
-        });
+    let project = session_cwd(path).or_else(|| {
+        let dir = path.parent()?.file_name()?.to_str()?;
+        Some(decode_project(dir))
+    });
     // 去重窗口跨扫描持久化:重复行常分落在两次扫描之间
     let mut order = jsonl_util::load_seen(&cursor);
     let mut seen: HashSet<String> = order.iter().cloned().collect();
@@ -192,6 +208,19 @@ mod tests {
         format!(
             r#"{{"type":"message","id":"{id}","timestamp":"2026-09-01T10:00:00.000Z","message":{{"model":"m","provider":"p","usage":{{"input":{input},"output":1,"cacheRead":0,"cacheWrite":0,"cost":{{"total":0.01}}}}}}}}"#
         )
+    }
+
+    #[test]
+    fn project_comes_from_the_header_or_else_the_directory_name() {
+        let file = temp_file("cwd");
+        std::fs::write(&file, "{\"type\":\"session\",\"cwd\":\"/Users/otae/my-app\"}\n").unwrap();
+        assert_eq!(session_cwd(&file).as_deref(), Some("/Users/otae/my-app"));
+        std::fs::write(&file, format!("{}\n", line("m1", 10))).unwrap();
+        assert_eq!(session_cwd(&file), None);
+        let _ = std::fs::remove_file(file);
+
+        assert_eq!(decode_project("--Users-otae--"), "/Users/otae");
+        assert_eq!(decode_project("--C--Code-app--"), r"C:\Code-app");
     }
 
     #[test]

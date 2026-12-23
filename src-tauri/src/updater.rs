@@ -32,6 +32,8 @@ const LATEST_API: &str = "https://api.github.com/repos/otae-1204/OTR/releases/la
 const HELPER_ARG: &str = "--apply-update";
 /// 便携包里程序的名字,见 `scripts/build-portable.ps1`
 const EXE_IN_ZIP: &str = "OTR.exe";
+/// 更新说明最多留这么多字节,正常的只有几 KB
+const MAX_NOTES: usize = 32 * 1024;
 
 type Version = [u64; 3];
 
@@ -51,6 +53,12 @@ struct Package {
     sha256: String,
 }
 
+struct Latest {
+    version: Version,
+    package: Option<Package>,
+    notes: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Updater {
     package: Mutex<Option<Package>>,
@@ -67,6 +75,8 @@ pub struct UpdateInfo {
     /// 这台机器能不能点一下就装好;不能就只给下载页
     pub can_install: bool,
     pub last_error: Option<String>,
+    /// 新版本的更新说明,Markdown 原文
+    pub notes: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -88,15 +98,16 @@ pub fn check(app: &AppHandle) -> Result<UpdateInfo, String> {
     let current = parse_version(&app.package_info().version.to_string())
         .ok_or("读不出当前版本号")?;
     let kind = current_exe(app).ok().and_then(|exe| installable_kind(&exe));
-    let (latest, package) = fetch_latest(kind)?;
-    let has_update = latest > current;
-    let package = package.filter(|_| has_update);
+    let latest = fetch_latest(kind)?;
+    let has_update = latest.version > current;
+    let package = latest.package.filter(|_| has_update);
     let state = app.state::<Updater>();
     let info = UpdateInfo {
-        latest_version: latest.map(|n| n.to_string()).join("."),
+        latest_version: latest.version.map(|n| n.to_string()).join("."),
         has_update,
         can_install: package.is_some(),
         last_error: state.last_error.clone().filter(|_| has_update),
+        notes: latest.notes.filter(|_| has_update),
     };
     *lock(&state.package) = package;
     Ok(info)
@@ -104,7 +115,7 @@ pub fn check(app: &AppHandle) -> Result<UpdateInfo, String> {
 
 /// 版本号只认已经发布的 Release。`main` 上的版本号会先于安装包推上去,拿它判断就会
 /// 提示一个还没有包可下的版本。
-fn fetch_latest(kind: Option<Kind>) -> Result<(Version, Option<Package>), String> {
+fn fetch_latest(kind: Option<Kind>) -> Result<Latest, String> {
     let release = http::fetch_json(|agent| {
         agent
             .get(LATEST_API)
@@ -116,7 +127,7 @@ fn fetch_latest(kind: Option<Kind>) -> Result<(Version, Option<Package>), String
         return Ok(found);
     }
     // API 对未登录请求按 IP 限次,共用出口时容易用完;网页地址的跳转里也有版本号,
-    // 但没有大小和校验值,所以只能提示、不能直接安装。
+    // 但没有大小、校验值和更新说明,所以只能提示、不能直接安装。
     let location = http::redirect_target(&format!("{RELEASES}/latest"))
         .map_err(|e| {
             eprintln!("[otr] 检测更新失败: {}", e.message());
@@ -128,11 +139,15 @@ fn fetch_latest(kind: Option<Kind>) -> Result<(Version, Option<Package>), String
     location
         .rsplit_once("/releases/tag/")
         .and_then(|(_, tag)| parse_version(tag))
-        .map(|v| (v, None))
+        .map(|version| Latest {
+            version,
+            package: None,
+            notes: None,
+        })
         .ok_or_else(|| "GitHub 没有返回版本号".to_string())
 }
 
-fn read_release(release: &Value, kind: Option<Kind>) -> Option<(Version, Option<Package>)> {
+fn read_release(release: &Value, kind: Option<Kind>) -> Option<Latest> {
     let version = parse_version(release["tag_name"].as_str()?)?;
     let package = kind.and_then(|kind| {
         release["assets"]
@@ -140,7 +155,26 @@ fn read_release(release: &Value, kind: Option<Kind>) -> Option<(Version, Option<
             .iter()
             .find_map(|asset| read_package(asset, kind, version))
     });
-    Some((version, package))
+    Some(Latest {
+        version,
+        package,
+        notes: read_notes(release),
+    })
+}
+
+fn read_notes(release: &Value) -> Option<String> {
+    let body = release["body"].as_str()?.trim();
+    if body.len() <= MAX_NOTES {
+        return (!body.is_empty()).then(|| body.to_string());
+    }
+    // 截在整行上,免得留下半个字或半截标记
+    let mut end = MAX_NOTES;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = &body[..end];
+    let head = head.rsplit_once('\n').map_or(head, |(lines, _)| lines);
+    Some(format!("{}\n\n……", head.trim_end()))
 }
 
 /// 名字、地址、大小、校验值有一样对不上就不装,只给下载页
@@ -613,7 +647,7 @@ mod tests {
             asset("OTR_0.4.2_x64-portable.zip"),
             asset("OTR_0.4.2_x64-setup.exe"),
         ]);
-        let name = |kind| read_release(&r, kind).unwrap().1.map(|p| p.name);
+        let name = |kind| read_release(&r, kind).unwrap().package.map(|p| p.name);
         assert_eq!(name(Some(Kind::Installer)).as_deref(), Some("OTR_0.4.2_x64-setup.exe"));
         assert_eq!(name(Some(Kind::Portable)).as_deref(), Some("OTR_0.4.2_x64-portable.zip"));
         assert_eq!(name(None), None);
@@ -636,8 +670,22 @@ mod tests {
             vec![with("browser_download_url", json!("https://example.com/x.exe"))],
         ] {
             let found = read_release(&release(assets.clone()), Some(Kind::Installer));
+            let found = found.map(|r| (r.version, r.package));
             assert_eq!(found, Some(([0, 4, 2], None)), "{assets:?}");
         }
+    }
+
+    #[test]
+    fn release_notes_are_kept_unless_blank() {
+        let notes = |body: Value| {
+            let mut r = release(vec![]);
+            r["body"] = body;
+            read_release(&r, None).unwrap().notes
+        };
+        assert_eq!(notes(json!("\r\n### 新增\r\n- 甲\r\n")).as_deref(), Some("### 新增\r\n- 甲"));
+        assert_eq!(notes(json!(" \r\n ")), None);
+        assert_eq!(notes(Value::Null), None);
+        assert_eq!(read_release(&release(vec![]), None).unwrap().notes, None);
     }
 
     #[test]

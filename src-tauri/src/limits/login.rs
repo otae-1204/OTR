@@ -4,7 +4,7 @@
 //! 命令只返回一句状态,不返回 Cookie、JWT 或票据。
 //!
 //! Windows 上 `cookies()` 不能在事件循环线程里调用,读取放在独立线程。
-//! 每个来源用自己的数据目录,不碰用户日常浏览器,也不碰 OTR 主窗口的 profile。
+//! 每个来源用自己的数据目录(macOS 用无痕窗口),不碰用户日常浏览器,也不碰 OTR 主窗口的 profile。
 
 use std::time::{Duration, Instant};
 
@@ -24,16 +24,22 @@ pub fn capture(app: &AppHandle, provider: &str, credential_name: &str) -> Result
         let _ = existing.destroy();
     }
 
-    let dir = std::env::temp_dir().join(format!("otr-cookie-login-{provider}"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建登录目录失败:{e}"))?;
-
-    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target.start.parse().map_err(|e| format!("登录地址无效:{e}"))?))
+    let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target.start.parse().map_err(|e| format!("登录地址无效:{e}"))?))
         .title(target.title)
         .inner_size(1100.0, 760.0)
         .center()
         .focused(true)
-        .data_directory(dir)
-        .on_navigation(|url| url.scheme() == "https" || url.scheme() == "http")
+        .on_navigation(|url| url.scheme() == "https" || url.scheme() == "http");
+    // macOS 的 WebView 不认数据目录;能指定独立存储的接口要 macOS 14,无痕没有这个限制
+    #[cfg(target_os = "macos")]
+    let builder = builder.incognito(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = {
+        let dir = std::env::temp_dir().join(format!("otr-cookie-login-{provider}"));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建登录目录失败:{e}"))?;
+        builder.data_directory(dir)
+    };
+    let win = builder
         .build()
         .map_err(|e| format!("打不开登录窗口:{e}"))?;
 

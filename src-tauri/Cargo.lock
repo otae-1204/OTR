@@ -2910,6 +2910,7 @@ dependencies = [
  "dunce",
  "keyring",
  "notify",
+ "objc2-app-kit",
  "pbkdf2",
  "rusqlite",
  "serde",

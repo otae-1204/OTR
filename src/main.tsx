@@ -2,6 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import { CookieGuide, cookieGuideProvider } from "./components/CookieGuide";
+import { TrayPopover } from "./components/TrayPopover";
+import { isMacPlatform } from "./components/WindowControls";
 import { ThemeProvider } from "./theme/ThemeProvider";
 import { bootTheme } from "./theme/apply";
 import "./index.css";
@@ -11,11 +13,14 @@ import "./index.css";
 bootTheme();
 
 const guide = cookieGuideProvider();
+const tray = new URLSearchParams(window.location.search).get("window") === "tray";
+// macOS 的托盘弹窗用系统外框,不透明
+if (tray && !isMacPlatform()) document.documentElement.dataset.floating = "";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ThemeProvider>
-      {guide ? <CookieGuide provider={guide} /> : <App />}
+      {tray ? <TrayPopover /> : guide ? <CookieGuide provider={guide} /> : <App />}
     </ThemeProvider>
   </React.StrictMode>,
 );

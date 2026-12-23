@@ -220,13 +220,6 @@ fn access_token_due(token: &str) -> bool {
     }
 }
 
-fn access_token_expired(token: &str) -> bool {
-    match jwt_exp_ms(token) {
-        Some(exp) => exp <= crate::model::now_ms(),
-        None => false,
-    }
-}
-
 fn jwt_exp_ms(token: &str) -> Option<i64> {
     let payload = token.split('.').nth(1)?;
     let bytes = b64url_decode(payload)?;
@@ -685,14 +678,6 @@ mod tests {
             "b": { "key": late, "expires_at": "2027-01-01T00:00:00Z" }
         });
         assert_eq!(select_access_token(&root).as_deref(), Some(late.as_str()));
-    }
-
-    #[test]
-    fn expired_jwt_is_detected_locally() {
-        let expired = jwt(1_000_000_000);
-        assert!(access_token_expired(&expired));
-        let fresh = jwt(4_000_000_000);
-        assert!(!access_token_expired(&fresh));
     }
 
     #[test]

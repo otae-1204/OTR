@@ -63,6 +63,8 @@ export interface ThemeContextValue {
   setMode: (mode: ThemeMode) => ApplyOutcome;
   /** 重新扫描主题目录,并按当前选择重新应用 */
   reload: () => Promise<void>;
+  /** 按设置文件重新应用:别的窗口改了主题时用 */
+  resync: () => Promise<void>;
   /** 托盘「恢复默认主题」已处理的次数;设置页据此刷新自己的设置快照 */
   resetSeq: number;
   agentColor: (id: string) => string;
@@ -230,6 +232,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     () => bootstrap(selectedId, preferredMode),
     [bootstrap, selectedId, preferredMode],
   );
+  const resync = useCallback(() => bootstrap(), [bootstrap]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
@@ -245,6 +248,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       selectTheme,
       setMode,
       reload,
+      resync,
       resetSeq,
       agentColor: (id: string) => pickAgentColor(theme, id),
       chartPalette: theme.chart.palette,
@@ -261,6 +265,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       selectTheme,
       setMode,
       reload,
+      resync,
       resetSeq,
     ],
   );
@@ -292,6 +297,7 @@ export function useTheme(): ThemeContextValue {
     selectTheme: noop,
     setMode: noop,
     reload: async () => undefined,
+    resync: async () => undefined,
     resetSeq: 0,
     agentColor: (id: string) => pickAgentColor(theme, id),
     chartPalette: theme.chart.palette,

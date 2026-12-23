@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { MinusIcon, RestoreIcon, SquareIcon, XIcon } from "./icons";
 
-/** macOS 用系统红绿灯,不画这组 Windows 按钮。 */
 export function isMacPlatform(): boolean {
   if (typeof navigator === "undefined") return false;
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
@@ -10,7 +9,7 @@ export function isMacPlatform(): boolean {
   return /mac/i.test(platform) || /Macintosh/.test(nav.userAgent);
 }
 
-/** 无边框窗口的最小化 / 最大化 / 关闭。macOS 不挂载,交给系统红绿灯。 */
+/** 主窗口的最小化 / 最大化 / 关闭,三个平台都用这组;macOS 的系统红绿灯在 lib.rs 里藏掉了。 */
 export function WindowControls() {
   const [maximized, setMaximized] = useState(false);
 

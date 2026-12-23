@@ -229,6 +229,8 @@ impl CustomAgentConfig {
 pub struct Settings {
     pub enabled_agents: Vec<String>,
     pub start_minimized: bool,
+    /// 关闭主窗口时收进托盘;false = 退出程序。登录窗、教程窗不受影响
+    pub close_to_tray: bool,
     /// **生效的**深浅模式:"dark" | "light"。历史字段名,含义是模式;主题见 `theme_id`。
     /// 选中只有一种模式的主题时它跟着变;用户自己的选择在 `preferred_mode`。
     pub theme: String,
@@ -297,6 +299,7 @@ impl Default for Settings {
         Self {
             enabled_agents: BUILTIN_AGENTS.iter().map(|s| s.to_string()).collect(),
             start_minimized: false,
+            close_to_tray: false,
             theme: "dark".into(),
             preferred_mode: "dark".into(),
             theme_id: default_theme_id(),
@@ -672,6 +675,17 @@ mod tests {
         assert_eq!(back.exchange_rate, 6.9);
         assert!(back.start_minimized);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 没有这一项的旧配置仍是关窗即退出;前端按 closeToTray 读写
+    #[test]
+    fn close_to_tray_is_off_until_chosen() {
+        let old: Settings = serde_json::from_str(r#"{"startMinimized":true}"#).unwrap();
+        assert!(!old.close_to_tray);
+        let on: Settings = serde_json::from_str(r#"{"closeToTray":true}"#).unwrap();
+        assert!(on.close_to_tray);
+        assert!(!old.agents_changed(&on), "改这一项不该触发重扫");
+        assert_eq!(serde_json::to_value(&on).unwrap()["closeToTray"], true);
     }
 
     /// 往返:账号配置存下来再读回来必须一致

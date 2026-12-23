@@ -12,6 +12,7 @@ import { useUsageData } from "./hooks/useUsageData";
 import { useTheme } from "./theme/ThemeProvider";
 import { awaitFirstShow, settle, showNow } from "./lib/firstShow";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   computeRange,
@@ -33,7 +34,7 @@ import { EmptyState, Skeleton } from "./components/Skeleton";
 import { SelectMenu } from "./components/SelectMenu";
 import { StatCard } from "./components/StatCard";
 import { ThemeMascot } from "./components/ThemeMascot";
-import { isMacPlatform, WindowControls } from "./components/WindowControls";
+import { WindowControls } from "./components/WindowControls";
 import { TrendChart } from "./components/TrendChart";
 import { HourProfile } from "./components/HourProfile";
 import {
@@ -89,6 +90,23 @@ export default function App() {
   const prevReqRef = useRef("");
 
   useEffect(awaitFirstShow, []);
+
+  // 托盘小卡片点了用量或额度,主窗口跟着切到那一页
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    listen<View>("nav://open", (e) => setView(e.payload))
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch((err) => console.error("[App] 订阅 nav://open 失败", err));
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
   useEffect(() => {
     if (!loading && !summary) showNow();
   }, [loading, summary]);
@@ -352,15 +370,15 @@ export default function App() {
         className="fixed top-0 z-50 flex h-16 w-full border-b border-border/50 bg-background text-foreground"
       >
         <div
-          className={`flex h-full min-w-0 flex-1 items-center justify-between pr-6 ${
-            isMacPlatform() ? "pl-[5.25rem]" : "pl-6"
-          }`}
+          className="flex h-full min-w-0 flex-1 items-center justify-between px-6"
           onMouseDown={(e) => {
             if (e.buttons !== 1) return;
             const target = e.target;
             if (!(target instanceof Element)) return;
             if (target.closest("button, a, input, textarea, select")) return;
             e.preventDefault();
+            // 双击的第二下不能再开始拖动:系统的拖动会吞掉松手,双击事件就不来了
+            if (e.detail === 2) return;
             void getCurrentWindow().startDragging();
           }}
           onDoubleClick={(e) => {
@@ -449,7 +467,7 @@ export default function App() {
             </div>
           </div>
         </div>
-        {isMacPlatform() ? null : <WindowControls />}
+        <WindowControls />
       </header>
 
       <main data-theme-part="main" className="relative z-10 min-h-screen">

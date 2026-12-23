@@ -659,10 +659,12 @@ impl Store {
     }
     // ---------- 查询 ----------
 
+    #[cfg(test)]
     fn totals_eq(conn: &Connection, date: &str) -> Result<Totals> {
         Self::totals_query(conn, "WHERE date = ?1", rusqlite::params![date])
     }
 
+    #[cfg(test)]
     fn totals_query(conn: &Connection, cond: &str, p: impl rusqlite::Params) -> Result<Totals> {
         let sql = format!(
             "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
@@ -689,6 +691,7 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn totals_for_date(&self, date: &str) -> Result<Totals> {
         let conn = self.reader();
         Self::totals_eq(&conn, date)

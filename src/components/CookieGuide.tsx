@@ -1,5 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isMacPlatform } from "./WindowControls";
+
+const DEVTOOLS_KEY = isMacPlatform() ? "⌘⌥I" : "F12";
 
 export type CookieGuideProvider = "qwen" | "stepfun" | "mistral";
 
@@ -99,7 +102,7 @@ function QwenGuide() {
             text: "用浏览器打开百炼 Coding Plan 页面,并登录。",
             url: "https://bailian.console.aliyun.com/cn-beijing/?tab=model#/efm/coding_plan",
           },
-          { text: "按 F12 打开开发者工具,切到「网络 / Network」。" },
+          { text: `按 ${DEVTOOLS_KEY} 打开开发者工具,切到「网络 / Network」。` },
           { text: "刷新页面,在筛选框输入 bailian-cs。" },
           {
             text: "点开发往 bailian-cs.console.aliyun.com 的那条请求,在请求头里复制整段 Cookie。",
@@ -131,7 +134,7 @@ function MistralGuide() {
             url: "https://admin.mistral.ai/subscription",
           },
           { text: "自动获取用不了时,用浏览器打开上面的地址并登录。" },
-          { text: "按 F12 打开开发者工具,切到「网络 / Network」,然后刷新页面。" },
+          { text: `按 ${DEVTOOLS_KEY} 打开开发者工具,切到「网络 / Network」,然后刷新页面。` },
           {
             text: "点一条发往 admin.mistral.ai 的请求,在请求头里复制整段 Cookie,贴回设置里保存。",
           },
@@ -157,7 +160,7 @@ function StepFunGuide() {
             text: "用浏览器打开 StepFun 控制台,并登录。",
             url: "https://platform.stepfun.com",
           },
-          { text: "按 F12 打开开发者工具,切到「网络 / Network」,然后刷新页面。" },
+          { text: `按 ${DEVTOOLS_KEY} 打开开发者工具,切到「网络 / Network」,然后刷新页面。` },
           {
             text: "在任意一条发往 platform.stepfun.com 的请求上右键,选「复制」→「以 cURL 格式复制 / Copy as cURL」。",
           },

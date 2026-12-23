@@ -6,6 +6,7 @@ pub mod lost_history;
 pub mod model;
 pub mod paths;
 pub mod peak;
+pub mod popover;
 pub mod pricing;
 pub mod providers;
 pub mod settings;
@@ -147,6 +148,21 @@ pub fn run() {
             tray::show_main(app);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            match (window.label(), event) {
+                ("main", tauri::WindowEvent::CloseRequested { api, .. }) => {
+                    api.prevent_close();
+                    close_main(app);
+                }
+                (popover::LABEL, tauri::WindowEvent::CloseRequested { api, .. }) => {
+                    api.prevent_close();
+                    popover::hide(app);
+                }
+                (popover::LABEL, tauri::WindowEvent::Focused(false)) => popover::hide(app),
+                _ => {}
+            }
+        })
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -200,11 +216,17 @@ pub fn run() {
                 first_show: AtomicBool::new(!start_minimized),
             });
             match_window_background(app.handle());
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main") {
+                hide_traffic_lights(&window);
+            }
             tray::setup(app.handle())?;
             let handle = app.handle().clone();
             std::thread::spawn(move || {
                 std::thread::sleep(FIRST_SHOW_DEADLINE);
                 show_main_once(&handle);
+                // 等主窗口出来了再建,不跟首屏抢
+                popover::prewarm(&handle);
             });
             let handle = watcher::start(app.handle().clone())?;
             {
@@ -255,9 +277,18 @@ pub fn run() {
             commands::check_update,
             commands::install_update,
             commands::open_releases,
+            popover::tray_popover_fit,
+            popover::tray_popover_act,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OTR");
+        .build(tauri::generate_context!())
+        .expect("error while running OTR")
+        .run(|_app, _event| {
+            // macOS 上从程序坞或访达再次打开时,系统不启动第二个进程,只发这个事件
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                tray::show_main(_app);
+            }
+        });
 }
 
 /// 前端自己最多等 1 秒就会要求显示,这里只防它根本没跑起来:窗口再空也得让用户看见
@@ -271,12 +302,54 @@ fn show_main_once(app: &AppHandle) {
     }
 }
 
+fn close_main(app: &AppHandle) {
+    let to_tray = app
+        .try_state::<AppState>()
+        .is_some_and(|state| lock(&state.settings).close_to_tray);
+    if to_tray {
+        tray::hide_main(app);
+    } else {
+        // 只关主窗口不够:登录窗或教程窗还开着时,程序会留在后台,而主窗口已经没了、再也叫不出来
+        app.exit(0);
+    }
+}
+
+/// 窗口按钮三个平台都由页面自己画,macOS 上把系统那三个藏起来。
+/// 不改成无边框窗口:那样会丢掉系统的圆角、阴影和边缘缩放
+#[cfg(target_os = "macos")]
+fn hide_traffic_lights(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSWindow, NSWindowButton};
+    let Ok(ptr) = window.ns_window() else {
+        return;
+    };
+    // SAFETY: 指针来自还开着的窗口;两处调用都在主线程上,AppKit 要求如此
+    let window: &NSWindow = unsafe { &*ptr.cast() };
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind) {
+            button.setHidden(true);
+        }
+    }
+}
+
 /// 窗口的原生底色跟随深浅模式:页面画出第一帧之前,以及拉大窗口的瞬间,露出来的是它
 fn match_window_background(app: &AppHandle) {
     let dark = lock(&app.state::<AppState>().settings).theme != "light";
     // 与 src/index.css 里两种模式的 --background 一致
     let color = if dark { (29, 29, 32) } else { (255, 255, 255) };
-    if let Some(window) = app.get_webview_window("main") {
+    // 托盘弹窗在 macOS 以外是透明的,涂了底色圆角外面就会露出方角
+    let labels: &[&str] = if cfg!(target_os = "macos") {
+        &["main", popover::LABEL]
+    } else {
+        &["main"]
+    };
+    for window in labels
+        .iter()
+        .filter_map(|label| app.get_webview_window(label))
+    {
         if let Err(e) = window.set_background_color(Some(color.into())) {
             eprintln!("[otr] 设置窗口底色失败: {e}");
         }
@@ -290,6 +363,7 @@ fn match_window_background(app: &AppHandle) {
 fn limits_loop(app: AppHandle) {
     // 先拉一轮再睡:否则启动后 60 秒内额度页是空的,用户会以为坏了
     let mut first = true;
+    let mut day = model::today_str();
     loop {
         if !first {
             let secs = {
@@ -300,6 +374,12 @@ fn limits_loop(app: AppHandle) {
             std::thread::sleep(std::time::Duration::from_secs(secs));
         }
         first = false;
+        // 过了零点但还没有新用量时没人更新托盘,「今日」会一直是昨天的数
+        let today = model::today_str();
+        if today != day {
+            day = today;
+            tray::update_today(&app);
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             limits::refresh(&app.state::<AppState>(), None);
         }));
@@ -483,7 +563,7 @@ fn run_scan_inner(app: &AppHandle, full: bool, only: Option<&HashSet<String>>, l
     }
 
     if changed || full || did_full_scan {
-        tray::update_today_tooltip(app);
+        tray::update_today(app);
         let _ = app.emit("usage://updated", ());
     }
 }
