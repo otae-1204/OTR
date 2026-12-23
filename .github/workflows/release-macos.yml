@@ -1,0 +1,96 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "可选：编完后顺手上传到已有的 GitHub Release（例如 v0.4.1），留空只保留 Artifact"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend checks
+        run: |
+          npm run typecheck
+          npm run test:theme
+          npm run test:range
+          npm run test:quota-groups
+          npm run test:peak-price
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build OTR.app
+        # 只打 .app，避开 Tauri 自带 bundle_dmg.sh 在无头环境调 Finder AppleScript 卡死
+        run: npm run build:macos:app
+
+      - name: Package headless DMG
+        id: dmg
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          APP_PATH="src-tauri/target/release/bundle/macos/OTR.app"
+          test -d "$APP_PATH"
+          STAGE=$(mktemp -d)
+          cp -R "$APP_PATH" "$STAGE/OTR.app"
+          ln -s /Applications "$STAGE/Applications"
+          DMG_NAME="OTR_${VERSION}_aarch64.dmg"
+          hdiutil create -volname "OTR ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$DMG_NAME"
+          rm -rf "$STAGE"
+          ls -lh "$DMG_NAME"
+          echo "dmg=$DMG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: otr-macos-aarch64-dmg
+          path: ${{ steps.dmg.outputs.dmg }}
+          retention-days: 14
+
+      - name: Attach DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          DMG_FILE: ${{ steps.dmg.outputs.dmg }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ] && [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ -n "$TAG" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_FILE" --clobber
+          else
+            echo "未找到对应 Release（tag='${TAG}'），DMG 已保留在本次 Workflow Artifact 中。"
+          fi

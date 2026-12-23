@@ -15,7 +15,7 @@
 - GitHub Release [v0.3.2](https://github.com/otae-1204/OTR/releases/tag/v0.3.2) 的 tag 仍指向 `786afef`，不包含上面两件。用户明确说发版之前，不要自己打 tag。
 - 本地 `git describe` 若仍显示 `v0.3.1`，是 tag 没 fetch。远程 tag：`v0.3.0` → `8a882ec`，`v0.3.1` → `fe20499`，`v0.3.2` → `786afef`。
 
-没有 CI。发版是本地 `npm run build:release`，再手动建 GitHub Release（NSIS + 便携 zip）。
+Windows 发版是本地 `npm run build:release`，再建 GitHub Release（NSIS + 便携 zip）；macOS 的 `.dmg` 由 `.github/workflows/release-macos.yml` 在 `v*` 标签或手动触发时由 GitHub Actions 编译并自动挂到对应 Release。
 
 ## 2. 这是什么
 
@@ -25,7 +25,7 @@
 
 技术栈：Rust edition 2021 + Tauri 2 + React 18 + TypeScript + Vite + Tailwind + Recharts。前端类型手写在 `src/api/bindings.ts`，没有 tauri-specta。SQLite 用 `rusqlite` bundled。Windows 凭据走 keyring；macOS 走钥匙串；Linux 不引入 keyring，额度凭据只认环境变量。
 
-窗口：Windows 无边框，标题栏按钮在 `src/components/WindowControls.tsx`。macOS 用 `src-tauri/tauri.macos.conf.json` 的 overlay 标题栏，系统红绿灯，打包目标 `.app` / `.dmg`。便携 zip 只在 Windows 生成。
+窗口：Windows 无边框，标题栏按钮在 `src/components/WindowControls.tsx`。macOS 用 `src-tauri/tauri.macos.conf.json` 的 overlay 标题栏，系统红绿灯在 `lib.rs` 里隐藏、同样用页面自己的按钮，打包目标 `.app` / `.dmg`。便携 zip 只在 Windows 生成。在 Mac 上直接 `npm run build`，Tauri 会自动合并 `tauri.macos.conf.json`，不用传 `--config`。打 `.dmg` 时会用脚本控制访达排版，远程终端没有这个授权会卡住，这时用 `npm run build:macos:app` 只打 `.app`。
 
 ## 3. 先看这些文件
 
@@ -35,6 +35,7 @@
 | 改额度 | `src-tauri/src/limits/mod.rs`，再看对应的 `limits/<provider>.rs` |
 | 改成本数字 | `store.rs` 的 `CostBasis`，以及 `pricing.rs` / `peak.rs` |
 | 改刷新、扫描、托盘 | `lib.rs` 的 `run_scan` / `RescanGate`，`watcher.rs`，`tray.rs` |
+| 改托盘小卡片、右键菜单 | `popover.rs`（窗口、位置、开关），`src/components/TrayPopover.tsx`（内容，`index.html?window=tray`） |
 | 改界面结构 | `src/App.tsx`（仪表盘 / 额度 / 设置，没有 `pages/`） |
 | 改主题 | `docs/theme_interface.md`，`src/theme/`，`docs/theme.schema.json` |
 | 加一个用量来源 | `ARCHITECTURE.md` 第 13 节，外加本文第 6 节 |
@@ -102,7 +103,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test limits_live -- --ignored 
 
 改界面时用 `npm run tauri dev` 把受影响的路径点一遍（仪表盘筛选、趋势图、额度卡、设置）。这是桌面 WebView，不是浏览器里的独立站点。用户习惯看一版编出来的程序，常会说「重新编译」。
 
-发版时三处版本号一起改（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；锁文件会跟着变）。没有 GitHub Actions。发版前先在 `CHANGELOG.md` 写好这一版，发布时把「未发布」换成日期，Release 说明直接用对应那一节，不另写一份。Release 要同时带上 `OTR_<版本>_x64-setup.exe` 和 `OTR_<版本>_x64-portable.zip`,文件名不能改:应用内更新按名字找包,缺哪个,哪种用户就只能手动下载。校验值由 GitHub 自动生成,只能发现下载损坏,防不了 Release 被人替换。用户说推送或发版之前，不要自己 push，也不要自己打 tag。
+发版时三处版本号一起改（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；锁文件会跟着变）。发版前先在 `CHANGELOG.md` 写好这一版，打安装包之前就把「未发布」换成日期（这份文件会打进程序，设置页「更新日志」显示的就是它），Release 说明直接用对应那一节，不另写一份，旧版本的设置页会把它显示成新版说明，只认标题、`-` 列表、粗体和行内代码。Windows 本地先编好 `OTR_<版本>_x64-setup.exe` 和 `OTR_<版本>_x64-portable.zip`（文件名不能改：应用内更新按名字找包，缺哪个哪种用户就只能手动下载），再用 `gh release create v<版本>` 一次性建 Release 并打 tag——这会同步触发 `.github/workflows/release-macos.yml`，自动编出 `OTR_<版本>_aarch64.dmg` 并补挂到同一个 Release。校验值由 GitHub 自动生成，只能发现下载损坏，防不了 Release 被人替换。用户说推送或发版之前，不要自己 push，也不要自己打 tag。
 
 ## 8. 和用户协作
 
