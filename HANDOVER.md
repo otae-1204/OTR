@@ -102,7 +102,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --test limits_live -- --ignored 
 
 改界面时用 `npm run tauri dev` 把受影响的路径点一遍（仪表盘筛选、趋势图、额度卡、设置）。这是桌面 WebView，不是浏览器里的独立站点。用户习惯看一版编出来的程序，常会说「重新编译」。
 
-发版时三处版本号一起改（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；锁文件会跟着变）。没有 GitHub Actions。Release 要同时带上 `OTR_<版本>_x64-setup.exe` 和 `OTR_<版本>_x64-portable.zip`,文件名不能改:应用内更新按名字找包,缺哪个,哪种用户就只能手动下载。校验值由 GitHub 自动生成,只能发现下载损坏,防不了 Release 被人替换。用户说推送或发版之前，不要自己 push，也不要自己打 tag。
+发版时三处版本号一起改（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`；锁文件会跟着变）。没有 GitHub Actions。发版前先在 `CHANGELOG.md` 写好这一版，发布时把「未发布」换成日期，Release 说明直接用对应那一节，不另写一份。Release 要同时带上 `OTR_<版本>_x64-setup.exe` 和 `OTR_<版本>_x64-portable.zip`,文件名不能改:应用内更新按名字找包,缺哪个,哪种用户就只能手动下载。校验值由 GitHub 自动生成,只能发现下载损坏,防不了 Release 被人替换。用户说推送或发版之前，不要自己 push，也不要自己打 tag。
 
 ## 8. 和用户协作
 
