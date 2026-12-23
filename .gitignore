@@ -6,3 +6,6 @@ src-tauri/gen/
 
 # CodeGraph 索引(本地工具产物,不入库)
 .codegraph/
+
+# 本地试用版、安装包和数据备份
+.agent-files/
