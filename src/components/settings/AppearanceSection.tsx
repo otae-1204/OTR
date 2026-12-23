@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { api, type Settings as AppSettings } from "../../api/bindings";
-import { compareVersions, fetchLatestVersion } from "../../lib/remote";
+import type { UpdateHook } from "../../hooks/useUpdate";
 import { useTheme } from "../../theme/ThemeProvider";
 import type { ThemeEntry, ThemeMode } from "../../theme/types";
 import type { ConfirmOptions } from "../ConfirmDialog";
 import { SelectMenu } from "../SelectMenu";
 import { DatabaseIcon, MoonIcon, RefreshIcon, SunIcon } from "../icons";
 import { SectionCard, Toggle } from "./SettingsUI";
+import { UpdateRow } from "./UpdateRow";
 
 export function AppearanceSection({
   settings,
@@ -14,7 +15,7 @@ export function AppearanceSection({
   persist,
   onDataChanged,
   appVersion,
-  updateLatest,
+  update,
   confirm,
 }: {
   settings: AppSettings | null;
@@ -22,17 +23,13 @@ export function AppearanceSection({
   persist: (next: AppSettings) => Promise<boolean>;
   onDataChanged: () => void;
   appVersion: string;
-  updateLatest: string | null;
+  update: UpdateHook;
   confirm: (options: ConfirmOptions) => Promise<boolean>;
 }) {
   const themeCtx = useTheme();
   const theme = themeCtx.mode;
   const [themeReloading, setThemeReloading] = useState(false);
   const [busyAction, setBusyAction] = useState<"none" | "refresh" | "rescan">("none");
-  const [updateState, setUpdateState] = useState<
-    "idle" | "checking" | "latest" | "available" | "error"
-  >("idle");
-  const [updateMsg, setUpdateMsg] = useState("");
 
   const applyTheme = (mode: ThemeMode) => {
     const outcome = themeCtx.setMode(mode);
@@ -79,36 +76,6 @@ export function AppearanceSection({
   const themeIssues = themeCtx.entries.filter(
     (e) => e.source === "user" && e.diagnostics.length > 0,
   );
-
-  const checkUpdate = async () => {
-    setUpdateState("checking");
-    setUpdateMsg("正在从 GitHub Releases 获取最新版本…");
-    try {
-      const latest = await fetchLatestVersion();
-      if (!latest) {
-        setUpdateState("error");
-        setUpdateMsg("获取失败:网络无法访问 GitHub,稍后再试");
-        return;
-      }
-      if (updateLatest && updateLatest !== latest) {
-        onDataChanged();
-      }
-      const cur = appVersion || "0.0.0";
-      if (latest === cur) {
-        setUpdateState("latest");
-        setUpdateMsg(`已是最新版本 v${cur}`);
-      } else if (compareVersions(latest, cur) > 0) {
-        setUpdateState("available");
-        setUpdateMsg(`发现新版本 v${latest}(当前 v${cur}),前往 Releases 页下载`);
-      } else {
-        setUpdateState("latest");
-        setUpdateMsg(`本地 v${cur} 比 Releases 上的 v${latest} 还新(开发版?)`);
-      }
-    } catch {
-      setUpdateState("error");
-      setUpdateMsg("获取失败,请检查网络");
-    }
-  };
 
   const handleRefresh = async () => {
     setBusyAction("refresh");
@@ -305,39 +272,7 @@ export function AppearanceSection({
         icon={<RefreshIcon className="h-4 w-4 text-primary" />}
         title="版本与缓存"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/40 px-4 py-3">
-          <div className="min-w-0">
-            <div className="text-sm font-medium">
-              当前版本 {appVersion || "0.1.0"}
-              {updateLatest ? (
-                <span data-theme-part="badge" className="ml-2 rounded-md bg-notice/15 px-1.5 py-0.5 text-xs font-medium text-notice">
-                  可更新到 v{updateLatest}
-                </span>
-              ) : null}
-            </div>
-            {updateMsg ? (
-              <div
-                className={`mt-1 text-xs ${
-                  updateState === "error" ? "text-destructive" : "text-muted-foreground"
-                }`}
-              >
-                {updateMsg}
-              </div>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            onClick={() => void checkUpdate()}
-            disabled={updateState === "checking"}
-            data-theme-part="button"
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium transition-colors hover:bg-overlay/5 disabled:opacity-50"
-          >
-            <RefreshIcon
-              className={`h-3.5 w-3.5 ${updateState === "checking" ? "animate-spin" : ""}`}
-            />
-            检测更新
-          </button>
-        </div>
+        <UpdateRow appVersion={appVersion} update={update} />
 
         <div className="flex flex-wrap items-center gap-3 px-4 py-3">
           <button

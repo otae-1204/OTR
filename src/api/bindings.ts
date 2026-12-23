@@ -285,6 +285,19 @@ export const AGENT_LABELS: Record<string, string> = {
  * 组件通过 useTheme().agentColor(id) 取色;默认值见 src/theme/builtin.ts。
  */
 
+export interface UpdateInfo {
+  latestVersion: string;
+  hasUpdate: boolean;
+  /** false 时只能去下载页:这个系统没有安装包,或者暂时拿不到包的校验信息 */
+  canInstall: boolean;
+  /** 上一次更新没装成的原因 */
+  lastError: string | null;
+}
+
+export type UpdateProgress =
+  | { stage: "downloading"; downloaded: number; total: number }
+  | { stage: "installing" };
+
 export const api = {
   /** 首屏就绪,显示主窗口。只有启动后第一次有效;设了启动最小化则什么都不做 */
   showMainWhenReady: () => invoke<void>("show_main_when_ready"),
@@ -373,4 +386,8 @@ export const api = {
     invoke<string>("import_agent_icon", { id, source }),
   clearAgentIcon: (id: string) => invoke<void>("clear_agent_icon", { id }),
   agentIconData: () => invoke<Record<string, string>>("agent_icon_data"),
+  checkUpdate: () => invoke<UpdateInfo>("check_update"),
+  /** 成功后程序会自己重启;进度走 `update://progress` */
+  installUpdate: () => invoke<void>("install_update"),
+  openReleases: () => invoke<void>("open_releases"),
 };

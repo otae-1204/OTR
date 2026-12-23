@@ -764,6 +764,29 @@ pub fn agent_icon_data(app: AppHandle) -> std::collections::HashMap<String, Stri
     out
 }
 
+/// 查 GitHub 上最新的 Release。联网最长几十秒,不能占着窗口线程。
+#[tauri::command]
+pub async fn check_update(
+    app: AppHandle,
+) -> std::result::Result<crate::updater::UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::updater::check(&app))
+        .await
+        .map_err(|e| format!("检测更新中断:{e}"))?
+}
+
+/// 下载并换上新版,成功后程序自己重启。进度走 `update://progress` 事件。
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> std::result::Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || crate::updater::install(&app))
+        .await
+        .map_err(|e| format!("更新中断:{e}"))?
+}
+
+#[tauri::command]
+pub async fn open_releases() -> std::result::Result<(), String> {
+    crate::updater::open_releases()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

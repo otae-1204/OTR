@@ -1,4 +1,4 @@
-//! 限额查询共用的 HTTP 层:**认系统代理**。
+//! 限额查询与应用更新共用的 HTTP 层:**认系统代理**。
 //!
 //! 实测踩到的坑:本机开了本地代理(`HKCU\...\Internet Settings` 的 `ProxyServer`
 //! = 127.0.0.1:7897),`cursor.com` 直连能通,但 `chatgpt.com` **直连必超时**。
@@ -328,6 +328,39 @@ where
         }
     }
     Err(last.unwrap_or_else(|| HttpFailure::Transport("没有可用的连接方式".into())))
+}
+
+/// 只问一个地址跳去哪,不跟过去
+pub fn redirect_target(url: &str) -> std::result::Result<String, HttpFailure> {
+    let mut last = HttpFailure::Transport("没有可用的连接方式".into());
+    for proxy in attempts() {
+        let agent = build_with_redirects(
+            proxy.as_deref(),
+            HTTP_CONNECT_TIMEOUT_SECS,
+            HTTP_TIMEOUT_SECS,
+            0,
+        );
+        last = match agent.head(url).call() {
+            Ok(resp) => match resp.header("location") {
+                Some(to) => return Ok(to.to_string()),
+                None => HttpFailure::Status(resp.status(), String::new()),
+            },
+            Err(ureq::Error::Status(code, _)) => HttpFailure::Status(code, String::new()),
+            Err(ureq::Error::Transport(e)) => HttpFailure::Transport(e.to_string()),
+        };
+    }
+    Err(last)
+}
+
+/// 下载大文件用:不限总时长,网速慢也要能下完;只在 30 秒收不到数据时放弃
+pub fn download_agent(proxy: Option<&str>) -> ureq::Agent {
+    let b = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout_read(Duration::from_secs(30));
+    match proxy.and_then(|p| ureq::Proxy::new(p).ok()) {
+        Some(px) => b.proxy(px).build(),
+        None => b.build(),
+    }
 }
 
 /// 和 `fetch_json` 同一套代理重试,但把响应体当文本返回。

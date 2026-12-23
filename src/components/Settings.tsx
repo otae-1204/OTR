@@ -6,6 +6,7 @@ import {
   type AgentStatus,
   type Settings as AppSettings,
 } from "../api/bindings";
+import type { UpdateHook } from "../hooks/useUpdate";
 import { useTheme } from "../theme/ThemeProvider";
 import { useConfirm } from "./ConfirmDialog";
 import { CoinsIcon, DatabaseIcon, GaugeIcon, SunIcon, XIcon } from "./icons";
@@ -36,15 +37,14 @@ interface SettingsProps {
   /** 设置变更 / 手动扫描后通知父级刷新数据 */
   onDataChanged: () => void;
   appVersion: string;
-  /** GitHub 检测到的新版本号,null 表示无更新 */
-  updateLatest: string | null;
+  update: UpdateHook;
 }
 
 export function Settings({
   agents,
   onDataChanged,
   appVersion,
-  updateLatest,
+  update,
 }: SettingsProps) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [models, setModels] = useState<string[]>([]);
@@ -146,7 +146,7 @@ export function Settings({
       id: "general",
       label: "外观与通用",
       icon: <SunIcon className="h-3.5 w-3.5 shrink-0" />,
-      dot: !!updateLatest,
+      dot: update.info?.hasUpdate,
     },
     {
       id: "sources",
@@ -206,7 +206,7 @@ export function Settings({
                     {item.dot ? (
                       <span
                         className="h-1.5 w-1.5 shrink-0 rounded-full bg-notice"
-                        title={`发现新版本 v${updateLatest}`}
+                        title={`发现新版本 v${update.info?.latestVersion}`}
                       />
                     ) : null}
                   </span>
@@ -230,7 +230,7 @@ export function Settings({
               persist={persist}
               onDataChanged={onDataChanged}
               appVersion={appVersion}
-              updateLatest={updateLatest}
+              update={update}
               confirm={confirm}
             />
           </div>

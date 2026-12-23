@@ -31,6 +31,10 @@ aes-gcm = "0.10"
 cbc = "0.1"
 pbkdf2 = "0.12"
 sha1 = "0.10"
+# 应用内更新:校验下载的包、从便携包里取出程序
+sha2 = "0.10"
+dunce = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # 凭据库按平台收窄。Linux 的 keyring 会拖进整套 zbus,那边继续走环境变量。
 # macOS 只用系统钥匙串(v1 里的 apple-native);zbus 依赖本身被 crate 限制在 Linux。

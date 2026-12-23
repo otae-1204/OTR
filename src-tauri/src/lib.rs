@@ -12,6 +12,7 @@ pub mod settings;
 pub mod store;
 pub mod themes;
 pub mod tray;
+pub mod updater;
 pub mod watcher;
 
 use std::collections::{HashMap, HashSet};
@@ -138,6 +139,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 pub fn run() {
+    if updater::run_helper() {
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main(app);
@@ -178,7 +182,8 @@ pub fn run() {
             let settings_path = dir.join("settings.json");
             let settings = Settings::load(&settings_path);
             // 启动时最小化:设置里声明了很久,但以前 Rust 侧从来没有读过它
-            let start_minimized = settings.start_minimized;
+            let just_updated = updater::setup(app.handle());
+            let start_minimized = settings.start_minimized && !just_updated;
             app.manage(AppState {
                 store,
                 providers: providers::all_providers(),
@@ -247,6 +252,9 @@ pub fn run() {
             commands::import_agent_icon,
             commands::clear_agent_icon,
             commands::agent_icon_data,
+            commands::check_update,
+            commands::install_update,
+            commands::open_releases,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OTR");

@@ -320,6 +320,7 @@ src-tauri/
 │   ├── peak.rs                # 峰谷时段判定 + 按桶的峰值占比
 │   ├── tray.rs                # 托盘图标 / tooltip / 菜单
 │   ├── watcher.rs             # notify + 2 秒防抖 → run_scan
+│   ├── updater.rs             # 应用内更新:检测、下载校验、换程序、重启
 │   ├── error.rs               # AppError / Result
 │   ├── limits/                # 额度页(网络查询,与用量统计无关)
 │   │   ├── mod.rs             # 统一模型 + 账号编排 + 内存缓存
@@ -366,10 +367,11 @@ src/
 ├── api/bindings.ts              # 手写的类型与命令封装
 ├── lib/firstShow.ts             # 首屏齐了才显示主窗口,之前不播动画
 ├── hooks/useToday.ts            # 今天的本地日期,跨零点自动更新
+├── hooks/useUpdate.ts           # 检测更新与更新进度
 ├── hooks/useUsageData.ts        # summary + agents + settings;事件订阅 + 30s 轮询 + in-flight 去重
 ├── lib/
 │   ├── format.ts  range.ts      # 格式化;日期区间与上一周期对比
-│   ├── remote.ts                # GitHub 版本 + 实时汇率
+│   ├── remote.ts                # 实时汇率
 │   └── limitsLayout.ts          # 额度卡拖拽排布(localStorage,不进 settings.json)
 ├── theme/                       # 主题接口(见 docs/theme_interface.md)
 │   ├── builtin.ts               # 内置 otr + 蓝色大肥鱼(清单来自 examples/themes/blue-whale.json)
@@ -430,8 +432,14 @@ src/
 - `save_limit_credential(name, secret) / delete_limit_credential(name)`(读写系统凭据库;名字必须是内置条目或 `limit.*` 生成名)
 - `open_cookie_guide(provider)`(Cookie 教程窗口,只认 `qwen` / `stepfun`。必须是 async:同步建 WebView 会和事件循环互相等待,窗口停在白屏)
 
+**更新 Commands**
+- `check_update() -> { latestVersion, hasUpdate, canInstall, lastError }`(只认已发布的 Release。`canInstall` 为 false 时界面只给下载页:非 Windows x64、Release 里没有对应的包、包没带校验值,或 GitHub API 限次后只查到版本号)
+- `install_update()`(装的是上一次 `check_update` 找到的包,不收地址参数;成功后程序自己重启)
+- `open_releases()`(用系统浏览器打开下载页)
+
 **Events(后端推送)**
 - `usage://updated`(轻量信号,前端收到后重拉 summary)
+- `update://progress`(`{stage:"downloading", downloaded, total}` 或 `{stage:"installing"}`)
 
 ## 9. 额度页(limits/)
 

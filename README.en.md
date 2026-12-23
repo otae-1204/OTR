@@ -45,6 +45,7 @@ Custom agents are supported: point any of the three built-in parsers (Claude Cod
 - Themes: switch built-in and third-party themes in Settings. A single-mode theme temporarily locks light or dark and restores your preference when you switch back. Examples live in [`examples/themes`](examples/themes)
 - Model share donut with click-through details and cache hit-rate
 - Cost pricing: one-click fetch from models.dev, manual editing, exchange rate
+- One-click in-app updates on Windows, for both the installed and portable builds
 - SQLite snapshots — history survives agent log cleanup
 
 ## Development

@@ -7,10 +7,10 @@ import {
   type Totals,
 } from "./api/bindings";
 import { useToday } from "./hooks/useToday";
+import { useUpdate } from "./hooks/useUpdate";
 import { useUsageData } from "./hooks/useUsageData";
 import { useTheme } from "./theme/ThemeProvider";
 import { awaitFirstShow, settle, showNow } from "./lib/firstShow";
-import { compareVersions, fetchLatestVersion } from "./lib/remote";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -335,29 +335,13 @@ export default function App() {
   const currency = settings?.currency ?? "CNY";
   const exchangeRate = settings?.exchangeRate ?? 7.2;
 
-  // 版本检测:启动时查一次 GitHub Releases(失败静默)
   const [appVersion, setAppVersion] = useState("");
-  const [updateLatest, setUpdateLatest] = useState<string | null>(null);
   useEffect(() => {
-    let active = true;
     getVersion()
-      .then((v) => {
-        if (active) setAppVersion(v);
-        return v;
-      })
-      .catch(() => "");
-    fetchLatestVersion().then((latest) => {
-      if (!active || !latest) return;
-      getVersion()
-        .then((cur) => {
-          if (active && compareVersions(latest, cur) > 0) setUpdateLatest(latest);
-        })
-        .catch(() => undefined);
-    });
-    return () => {
-      active = false;
-    };
+      .then(setAppVersion)
+      .catch(() => undefined);
   }, []);
+  const update = useUpdate();
 
   return (
     <AgentIconOverrides.Provider value={agentIconUrls}>
@@ -455,10 +439,10 @@ export default function App() {
               >
                 <SettingsIcon className="h-3.5 w-3.5" />
                 设置
-                {updateLatest ? (
+                {update.info?.hasUpdate ? (
                   <span
                     className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-notice ring-2 ring-background"
-                    title={`发现新版本 v${updateLatest}`}
+                    title={`发现新版本 v${update.info.latestVersion}`}
                   />
                 ) : null}
               </button>
@@ -649,7 +633,7 @@ export default function App() {
               agents={agents}
               onDataChanged={refresh}
               appVersion={appVersion}
-              updateLatest={updateLatest}
+              update={update}
             />
           </div>
         )}
